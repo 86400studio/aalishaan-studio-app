@@ -246,6 +246,10 @@ function doubles() {
     recordEvent: vi.fn<PaymentStore["recordEvent"]>(refuse),
     processEvent: vi.fn<PaymentStore["processEvent"]>(refuse),
     returnState: vi.fn<PaymentStore["returnState"]>(async () => ok(null)),
+    // 0010: no verified return on record unless a case says so — never `true` by default.
+    returnVerified: vi.fn<PaymentStore["returnVerified"]>(async () =>
+      ok(false),
+    ),
     recordProviderCheck: vi.fn<PaymentStore["recordProviderCheck"]>(refuse),
     confirmationView: vi.fn<PaymentStore["confirmationView"]>(async () =>
       ok(null),
@@ -1442,6 +1446,242 @@ describe("a review beside money is a payment being checked — never a usable fo
     );
     orderReads(ok(EXPIRED_ORDER));
     expect(await resume()).toStrictEqual(HELD);
+  });
+});
+
+// The independent review's round 5, finding 1: once a payment's signed failure and its verified return are both on
+// record — in either arrival order — 0009 leaves the order pending, flagged payment_state_conflict, with that payment's
+// row `failed`, so its counts show no verified payment. The return's own record (0010) is the evidence a reload reads.
+describe("a verified return on record — the order's link on every later read (the independent review's round 5, finding 1)", () => {
+  /** What 0009 leaves either way (tests/integration/payments.test.ts → "0010 — …" reads it on TEST). */
+  const FLAGGED_FAILED = review(null, { failed: 1 });
+  let token = "";
+  let path = "";
+  beforeEach(() => {
+    // The REAL derivation over the order's own salt: the link is the order's original one, not a double's constant.
+    d.deriveToken.mockImplementation(deriveConfirmationToken);
+    token = deriveConfirmationToken(CONFIG.orderTokenSecret, SALT);
+    path = `/order/${token}`;
+  });
+  /** The order as issued: its stored hash is the real token's. */
+  const issued = (order: ReturnState): ReturnState => ({
+    ...order,
+    tokenHash: sha256(token),
+  });
+  const evidence = (answer: PaymentResult<boolean | null>) =>
+    d.payments.returnVerified.mockResolvedValue(answer);
+
+  it("a reload after the return and the failure, in either arrival order, answers confirming with the order's original link — one read of each, the provider not asked", async () => {
+    attemptIs(FLAGGED_FAILED);
+    orderReads(ok(issued(FLAGGED_FAILED)));
+    evidence(ok(true));
+    const result = await resume();
+    expect(result).toStrictEqual(confirming(path));
+    expect(d.payments.returnState.mock.calls).toEqual([
+      [attemptHash(KEY), null],
+    ]);
+    expect(d.payments.returnVerified.mock.calls).toEqual([[attemptHash(KEY)]]);
+    // The page then leaves for the order's own page, which shows it being confirmed (a review).
+    expect(resumeStep(result)).toMatchObject({ do: "order", path });
+    expectProviderNotAsked();
+    expectNoLaunch(result);
+    expect(d.report).not.toHaveBeenCalled();
+  });
+
+  it("the same submission sent again answers the same — confirming with the link, nothing created", async () => {
+    d.store.createPendingOrder.mockResolvedValue(
+      ok({ ...LINKED, needsReview: true, replayed: true }),
+    );
+    orderReads(ok(issued(FLAGGED_FAILED)));
+    evidence(ok(true));
+    const result = await submit();
+    expect(result).toStrictEqual(confirming(path));
+    expectNoLaunch(result);
+  });
+
+  it("a failed webhook alone leaves the order payable: a reload offers the payment again — no link, no evidence asked", async () => {
+    const failedAlone = orderRead({ payments: counts({ failed: 1 }) });
+    attemptIs(failedAlone);
+    orderReads(ok(issued(failedAlone)));
+    providerLists(FAI);
+    const result = await resume();
+    expect(result).toStrictEqual(LAUNCH);
+    expect(result).not.toHaveProperty("order_path");
+    expect(d.payments.returnVerified).not.toHaveBeenCalled();
+    expect(d.deriveToken).not.toHaveBeenCalled();
+  });
+
+  it("under review with no verified return on record — a provider-check hold, then that payment's signed failure, leaves the same counts and flag — confirming without a link", async () => {
+    attemptIs(FLAGGED_FAILED);
+    orderReads(ok(issued(FLAGGED_FAILED)));
+    evidence(ok(false));
+    const result = await resume();
+    expect(result).toStrictEqual(confirming(null));
+    expect(d.payments.returnVerified.mock.calls).toEqual([[attemptHash(KEY)]]);
+    expect(d.deriveToken).not.toHaveBeenCalled();
+    expect(resumeStep(result)).toMatchObject({ do: "notice", block: true });
+    expect(d.report).not.toHaveBeenCalled();
+  });
+
+  it("never bypasses the token check on a reload: a verified return on record, the order issued under another order-link secret — no link, and no dead one", async () => {
+    const elsewhere = deriveConfirmationToken("E".repeat(43), SALT);
+    attemptIs(FLAGGED_FAILED);
+    orderReads(ok({ ...FLAGGED_FAILED, tokenHash: sha256(elsewhere) }));
+    evidence(ok(true));
+    const result = await resume();
+    expect(result).toStrictEqual(confirming(null));
+    expect(d.payments.returnVerified).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(result)).not.toContain(elsewhere);
+    expect(JSON.stringify(result)).not.toContain(token);
+  });
+
+  it.each<[string, PaymentResult<boolean | null>, string]>([
+    [
+      "the read is refused",
+      { ok: false, refusal: "unavailable" },
+      "[checkout] return evidence unread (unavailable)",
+    ],
+    [
+      "the read finds no attempt",
+      ok(null),
+      "[checkout] return evidence missing",
+    ],
+  ])(
+    "gives no link, and says why in a code, when %s",
+    async (_label, answer, code) => {
+      attemptIs(FLAGGED_FAILED);
+      orderReads(ok(issued(FLAGGED_FAILED)));
+      evidence(answer);
+      expect(await resume()).toStrictEqual(confirming(null));
+      expect(d.deriveToken).not.toHaveBeenCalled();
+      expect(d.report.mock.calls).toEqual([[code]]);
+    },
+  );
+
+  it("a review a person has cleared is offered a payment again — the evidence is never asked for a launch (an audit row is permanent)", async () => {
+    const cleared = orderRead({ payments: counts({ failed: 1 }) });
+    attemptIs(cleared);
+    orderReads(ok(issued(cleared)));
+    providerLists(FAI);
+    evidence(ok(true));
+    expect(await resume()).toStrictEqual(LAUNCH);
+    expect(d.payments.returnVerified).not.toHaveBeenCalled();
+  });
+
+  it("an order flagged between the attempt read and the read after the provider's clear answer gives the link from the evidence", async () => {
+    attemptIs(orderRead());
+    orderReads(ok(issued(FLAGGED_FAILED)));
+    providerLists();
+    evidence(ok(true));
+    const result = await resume();
+    expect(result).toStrictEqual(confirming(path));
+    expect(d.fetchPayments).toHaveBeenCalledTimes(1);
+    expectNoLaunch(result);
+  });
+
+  it("an order the provider shows a live payment for, still under no review once read, takes its link from the evidence too", async () => {
+    providerLists(CAP);
+    d.payments.recordProviderCheck.mockResolvedValue(
+      ok({
+        held: false,
+        paymentStatus: "pending",
+        needsReview: false,
+        paymentHold: null,
+      }),
+    );
+    orderReads(ok(issued(orderRead({ payments: counts({ failed: 1 }) }))));
+    evidence(ok(true));
+    expect(await resume()).toStrictEqual(confirming(path));
+    evidence(ok(false));
+    expect(await resume()).toStrictEqual(confirming(null));
+  });
+
+  it("an order the provider shows a live payment for, flagged by the time it is read, takes its link from the evidence — read once", async () => {
+    providerLists(CAP);
+    d.payments.recordProviderCheck.mockResolvedValue(
+      ok({
+        held: false,
+        paymentStatus: "pending",
+        needsReview: true,
+        paymentHold: null,
+      }),
+    );
+    orderReads(ok(issued(FLAGGED_FAILED)));
+    evidence(ok(true));
+    const result = await resume();
+    expect(result).toStrictEqual(confirming(path));
+    expect(d.payments.returnVerified).toHaveBeenCalledTimes(1);
+    expectNoLaunch(result);
+  });
+
+  it.each<[string, ReturnState]>([
+    ["a confirmed order", CONFIRMED_ORDER],
+    ["a payment reported by a verified return", review(null, { reported: 1 })],
+    ["a payment authorised by a signed event", review(null, { authorized: 1 })],
+  ])(
+    "gives the link and asks for no evidence when the counts already show a signal (%s)",
+    async (_label, order) => {
+      attemptIs(order);
+      orderReads(ok(issued(order)));
+      expect(await resume()).toMatchObject({ order_path: path });
+      expect(d.payments.returnVerified).not.toHaveBeenCalled();
+    },
+  );
+
+  it("asks for no evidence on an ordinary relaunch, nor for an attempt that was never linked", async () => {
+    attemptIs(orderRead());
+    orderReads(ok(issued(orderRead())));
+    providerLists();
+    expect(await resume()).toStrictEqual(LAUNCH);
+    d.store.attemptState.mockResolvedValue(
+      ok({
+        ...LINKED,
+        providerOrderState: "failed",
+        providerOrderId: null,
+        needsReview: true,
+      }),
+    );
+    orderReads(ok(issued(review(null, { failed: 1 }))));
+    expect(await resume()).toStrictEqual(HELD);
+    expect(d.payments.returnVerified).not.toHaveBeenCalled();
+  });
+
+  // Under review and no longer pending: S1.7 writes no such payment status (only `captured`); S1.8's expiry job will.
+  // A verified return on record stands there for a payment the customer made, as a reported payment already does.
+  describe("an order under review that is no longer pending", () => {
+    const EXPIRED_FLAGGED = orderRead({
+      paymentStatus: "expired",
+      needsReview: true,
+      payments: counts({ failed: 1 }),
+    });
+
+    it("with a verified return on record is confirming, with its link — the evidence read once for the answer and the link", async () => {
+      attemptIs(EXPIRED_FLAGGED);
+      orderReads(ok(issued(EXPIRED_FLAGGED)));
+      evidence(ok(true));
+      expect(await resume()).toStrictEqual(confirming(path));
+      expect(d.payments.returnVerified).toHaveBeenCalledTimes(1);
+      expectProviderNotAsked();
+    });
+
+    it("with none is held, as before", async () => {
+      attemptIs(EXPIRED_FLAGGED);
+      orderReads(ok(issued(EXPIRED_FLAGGED)));
+      evidence(ok(false));
+      expect(await resume()).toStrictEqual(HELD);
+    });
+
+    it("whose evidence cannot be read is uncertain — never held beside a usable form", async () => {
+      attemptIs(EXPIRED_FLAGGED);
+      orderReads(ok(issued(EXPIRED_FLAGGED)));
+      evidence({ ok: false, refusal: "unavailable" });
+      const result = await resume();
+      expect(result).toStrictEqual(UNCERTAIN);
+      expect(resumeStep(result)).toMatchObject({ do: "notice", block: true });
+      expect(d.report).toHaveBeenCalledWith(
+        "[checkout] return evidence unread (unavailable)",
+      );
+    });
   });
 });
 

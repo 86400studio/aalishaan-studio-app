@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -21,10 +21,22 @@ import { resolveTestTarget } from "../../scripts/testing/lib/supabase-target.mjs
 
 import { orderPageState } from "@/lib/schemas/order-confirmation";
 import {
+  resumeCheckout,
+  verifyCheckoutReturn,
+  type FlowDependencies,
+} from "@/lib/server/checkout/flow";
+import type { CheckoutConfig } from "@/lib/server/checkout/gate";
+import {
   createCheckoutStore,
   type PendingOrderRequest,
   type RpcCall,
 } from "@/lib/server/checkout/store";
+import {
+  attemptHash as attemptHashOf,
+  deriveConfirmationToken,
+  issueConfirmationToken,
+  type IssuedConfirmation,
+} from "@/lib/server/checkout/tokens";
 import {
   byteaHex,
   createPaymentStore,
@@ -72,6 +84,13 @@ import {
  * reported by a verified return after confirmation, or for an order no longer awaiting its payment, flags the order
  * once and moves nothing else — a repeated return, or the return of the payment that confirmed the order, writes
  * nothing (finding 3).
+ *
+ * Since 0010_payment_return_evidence (the independent review's round 5; docs/database-changes/S1.7-0010-payment-
+ * return-evidence.md) the suite needs 0010 applied as well — its read is probed at the start, writing nothing — and
+ * also runs the checkout's own return and resume (src/lib/server/checkout/flow.ts) over these real stores, for orders
+ * made with a known attempt key and a token issued for real: a payment's signed failure and its verified return, in
+ * either order, give the order's original link on the return, its repeat and a reload; a failed webhook alone, and a
+ * provider-check hold before that failure, give none (finding 1).
  *
  * Orders are made through 0004's own functions, so the suite needs the effective business rule to be OPEN and
  * SYNTHETIC (the S1.6 test rule on TEST). While the rule is CLOSED only the access cases and the migration-text case
@@ -163,6 +182,15 @@ const probe6 = await privileged.rpc("payment_record_provider_check", {
 if (probe6.error?.code !== "ZP001")
   throw new Error(
     `0006_payment_evidence is not applied on TEST (payment_record_provider_check: ${probe6.error?.code ?? "no refusal"}) — apply it first (docs/database-changes/S1.7-0006-payment-evidence.md)`,
+  );
+// 0010's evidence read answers NULL for a hash no attempt has, writing nothing; without 0010 PostgREST finds no such
+// function.
+const probe10 = await privileged.rpc("payment_return_verified", {
+  p_attempt_hash: ZERO_HASH,
+});
+if (probe10.error || probe10.data !== null)
+  throw new Error(
+    `0010_payment_return_evidence is not applied on TEST (payment_return_verified: ${probe10.error?.code ?? "an answer for no attempt"}) — apply it first (docs/database-changes/S1.7-0010-payment-return-evidence.md)`,
   );
 
 // One purchasable variant of the first seeded artwork — the one the checkout suite never changes.
@@ -259,15 +287,25 @@ type Deadline = "past" | "soon" | "none";
  *            which the finalizer must still refuse.
  */
 async function newOrder(
-  options: { link?: boolean; quantity?: number; deadline?: Deadline } = {},
+  options: {
+    link?: boolean;
+    quantity?: number;
+    deadline?: Deadline;
+    /**
+     * 0010: the order made for a known attempt key with a token issued for real, so the checkout flow itself can be run
+     * over it and the order's link derived and compared — otherwise both are random, as before.
+     */
+    attemptKey?: string;
+    token?: IssuedConfirmation;
+  } = {},
 ): Promise<Order> {
-  const { link = true, quantity = 1, deadline } = options;
+  const { link = true, quantity = 1, deadline, attemptKey, token } = options;
   const n = next();
   const input: PendingOrderRequest = {
-    attemptHash: hex(),
+    attemptHash: attemptKey === undefined ? hex() : attemptHashOf(attemptKey),
     payloadMac: hex(),
-    tokenHash: hex(),
-    tokenSalt: hex(),
+    tokenHash: token?.hash ?? hex(),
+    tokenSalt: token?.salt ?? hex(),
     expectedTotalPaise: VARIANT.price * BigInt(quantity) + SHIPPING,
     fields: {
       name: `Payments Test ${runId}`,
@@ -693,7 +731,10 @@ afterAll(async () => {
 });
 
 const DENIED_EVENT = `evt_it_${runId}_denied`;
-/** The five functions as the server calls them since 0006 — the ledger step with its bytes, the check with a list. */
+/**
+ * The six payment functions as the server calls them — since 0006 the ledger step with its bytes and the check with a
+ * list, since 0010 the verified return's evidence.
+ */
 const CALLS: Array<[string, Row]> = [
   [
     "payment_record_event",
@@ -709,6 +750,8 @@ const CALLS: Array<[string, Row]> = [
     "payment_return_state",
     { p_attempt_hash: ZERO_HASH, p_verified_payment_id: null },
   ],
+  // 0010: the verified return's evidence — a read, refused to both all the same.
+  ["payment_return_verified", { p_attempt_hash: ZERO_HASH }],
   [
     "payment_record_provider_check",
     {
@@ -748,7 +791,7 @@ function deniedAtTheFunction(
   expect(result.data, name).toBeNull();
 }
 
-describe("0005_payment_finalization — access: the publishable key reaches none of the five functions", () => {
+describe("0005_payment_finalization — access: the publishable key reaches none of the six functions (0010's read among them)", () => {
   it.each(CALLS)(
     "%s is denied (42501) and writes nothing",
     async (name, args) => {
@@ -3590,6 +3633,200 @@ open(
         fulfilmentStatus: "cancelled",
         needsReview: false,
       });
+    });
+  },
+);
+
+open(
+  "0010 — the order's link that a verified return earns, found again whatever the payment's status by then (the independent review's round 5, finding 1)",
+  () => {
+    /** An order-link secret and a Razorpay key secret for this run only — placeholders: nothing here calls Razorpay. */
+    const LINK_SECRET = randomBytes(32).toString("base64url");
+    const KEY_SECRET = `it-key-secret-${runId}`;
+    const CONTEXT = { address: "203.0.113.10" };
+    const CONFIG: CheckoutConfig = {
+      context: "development",
+      projectRef: "abcdefghijklmnopqrst",
+      razorpayKeyId: "rzp_test_PLACEHOLDER0001",
+      razorpayKeySecret: KEY_SECRET,
+      orderTokenSecret: LINK_SECRET,
+      turnstileSiteKey: "1x00000000000000000000AA",
+      turnstileSecret: "placeholder-turnstile-secret",
+      turnstileHostnames: ["localhost"],
+    };
+    const reports: string[] = [];
+    const neverHere = (what: string) => async () => {
+      throw new Error(`${what} is never reached here`);
+    };
+    /**
+     * The checkout's own flow over the REAL checkout and payment stores on TEST — only the gates, the quota, Razorpay's
+     * read (it lists no live payment: a failed payment never is) and the log are doubled.
+     */
+    const flow: FlowDependencies = {
+      gate: () => ({ open: true, config: CONFIG }),
+      throttle: async () => ({ ok: true }),
+      verifyChallenge: neverHere("Turnstile"),
+      store: () => checkout,
+      createOrder: neverHere("a provider create"),
+      findOrders: neverHere("a provider lookup"),
+      issueToken: () => {
+        throw new Error("no order is made through the flow here");
+      },
+      paymentsGate: () => ({
+        open: true,
+        config: {
+          context: "development",
+          projectRef: CONFIG.projectRef,
+          razorpayKeyId: CONFIG.razorpayKeyId,
+          razorpayKeySecret: KEY_SECRET,
+          razorpayWebhookSecret: `it-webhook-secret-${runId}`,
+          orderTokenSecret: LINK_SECRET,
+        },
+      }),
+      payments: () => payments,
+      fetchPayments: async () => ({ outcome: "found", payments: [] }),
+      deriveToken: deriveConfirmationToken,
+      report: (message) => {
+        reports.push(message);
+      },
+    };
+
+    type FlowOrder = Order & { key: string; path: string };
+    /** An order made for a known attempt key with a token issued for real: its original link is derivable here. */
+    async function flowOrder(): Promise<FlowOrder> {
+      const key = randomBytes(32).toString("base64url");
+      const token = issueConfirmationToken(LINK_SECRET);
+      const o = await newOrder({ attemptKey: key, token });
+      const derived = deriveConfirmationToken(LINK_SECRET, token.salt);
+      expect(createHash("sha256").update(derived).digest("hex")).toBe(
+        o.tokenHash,
+      );
+      return { ...o, key, path: `/order/${derived}` };
+    }
+    /** Checkout's signature as Razorpay makes it: over the order's STORED provider order id and the payment id. */
+    const signature = (o: FlowOrder, paymentId: string) =>
+      createHmac("sha256", KEY_SECRET)
+        .update(`${o.providerOrderId}|${paymentId}`)
+        .digest("hex");
+    const returnOf = (o: FlowOrder, paymentId: string) =>
+      verifyCheckoutReturn(
+        {
+          attempt_key: o.key,
+          razorpay_payment_id: paymentId,
+          razorpay_signature: signature(o, paymentId),
+        },
+        CONTEXT,
+        flow,
+      );
+    const reload = (o: FlowOrder) =>
+      resumeCheckout({ attempt_key: o.key }, CONTEXT, flow);
+    const evidenceOf = (o: Order) => payments.returnVerified(o.attemptHash);
+    const confirmingWith = (o: Order, path: string | null) => ({
+      status: "confirming",
+      order_number: o.number,
+      order_path: path,
+    });
+    const checked = async (o: Order, shown: ObservedPayment[]) => {
+      const result = await payments.recordProviderCheck(o.paId, shown);
+      if (!result.ok) throw new Error(`check refused: ${result.refusal}`);
+      return result.value;
+    };
+
+    it("answers through the server's adapter as the function does: NULL for no attempt, a malformed hash refused, false for an attempt with no return, true once a verified return is on record", async () => {
+      expect(await payments.returnVerified(ZERO_HASH)).toEqual({
+        ok: true,
+        value: null,
+      });
+      expect(await payments.returnVerified("not-a-hash")).toEqual({
+        ok: false,
+        refusal: "invalid_request",
+      });
+      const o = await newOrder();
+      expect(await evidenceOf(o)).toEqual({ ok: true, value: false });
+      expect(await evidenceOf(await newOrder({ link: false }))).toEqual({
+        ok: true,
+        value: false,
+      });
+      expect((await payments.returnState(o.attemptHash, pay(o).id)).ok).toBe(
+        true,
+      );
+      expect(await evidenceOf(o)).toEqual({ ok: true, value: true });
+    });
+
+    it("the payment's signed failure, then its verified return: the return answers the order's original link, its repeat the same, a reload confirming with it — the order flagged, nothing confirmed", async () => {
+      reports.length = 0;
+      const o = await flowOrder();
+      const a = pay(o);
+      expect(await outcomeOf(FAILED, a)).toBe("recorded:failed");
+      expect(await evidenceOf(o)).toEqual({ ok: true, value: false });
+      const first = await returnOf(o, a.id);
+      expect(first).toEqual({ status: "verified", order_path: o.path });
+      expect(await standing(o.id)).toEqual(FLAGGED);
+      expect((await payRow(a.id))?.status).toBe("failed");
+      expect(await evidenceOf(o)).toEqual({ ok: true, value: true });
+      expect(await returnOf(o, a.id)).toEqual(first);
+      expect(await reload(o)).toEqual(confirmingWith(o, o.path));
+      expect(await stages(o.id)).toEqual([0]);
+      expect(await outbox(o.id)).toEqual([]);
+      expect(reports).toEqual([]);
+    });
+
+    it("the verified return first, then the payment's signed failure: the same link on the return, on a return repeated after the failure, and on a reload", async () => {
+      reports.length = 0;
+      const o = await flowOrder();
+      const a = pay(o);
+      const first = await returnOf(o, a.id);
+      expect(first).toEqual({ status: "verified", order_path: o.path });
+      expect(await outcomeOf(FAILED, a)).toBe("review:payment_state_conflict");
+      expect(await standing(o.id)).toEqual(FLAGGED);
+      expect((await payRow(a.id))?.status).toBe("failed");
+      expect(await evidenceOf(o)).toEqual({ ok: true, value: true });
+      expect(await returnOf(o, a.id)).toEqual(first);
+      expect(await reload(o)).toEqual(confirmingWith(o, o.path));
+      expect(await stages(o.id)).toEqual([0]);
+      expect(await outbox(o.id)).toEqual([]);
+      expect(reports).toEqual([]);
+    });
+
+    it("a failed webhook alone gives no link — a reload offers the payment again; a provider-check hold before the failure leaves the same counts and flag as a return would, and still no link", async () => {
+      reports.length = 0;
+      const o = await flowOrder();
+      const a = pay(o);
+      expect(await outcomeOf(FAILED, a)).toBe("recorded:failed");
+      const again = await reload(o);
+      expect(again).toMatchObject({ status: "launch" });
+      expect(again).not.toHaveProperty("order_path");
+      expect(await evidenceOf(o)).toEqual({ ok: true, value: false });
+
+      const h = await flowOrder();
+      const b = pay(h);
+      expect(await checked(h, [live(h, b.id, "authorized")])).toMatchObject({
+        held: true,
+      });
+      expect(await outcomeOf(FAILED, b)).toBe("review:payment_state_conflict");
+      expect(await standing(h.id)).toEqual(FLAGGED);
+      const read = await payments.returnState(h.attemptHash, null);
+      expect(read.ok && read.value?.payments).toEqual({
+        reported: 0,
+        authorized: 0,
+        captured: 0,
+        failed: 1,
+      });
+      expect(await evidenceOf(h)).toEqual({ ok: true, value: false });
+      expect(await reload(h)).toEqual(confirmingWith(h, null));
+      expect(reports).toEqual([]);
+    });
+
+    it("a return the database refuses — a payment id another order holds — leaves no evidence, and a reload gives no link", async () => {
+      const owner = await newOrder();
+      const theirs = pay(owner).id;
+      expect((await payments.returnState(owner.attemptHash, theirs)).ok).toBe(
+        true,
+      );
+      const o = await flowOrder();
+      expect(await returnOf(o, theirs)).toEqual({ status: "rejected" });
+      expect(await evidenceOf(o)).toEqual({ ok: true, value: false });
+      expect(await reload(o)).not.toHaveProperty("order_path");
     });
   },
 );

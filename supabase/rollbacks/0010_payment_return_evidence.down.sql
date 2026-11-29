@@ -1,0 +1,21 @@
+-- 0010_payment_return_evidence.down.sql — the schema-recovery artifact paired with
+-- supabase/migrations/0010_payment_return_evidence.sql (S1.7, after the independent review's round 5).
+--
+-- This file lives outside supabase/migrations/ on purpose: `supabase db push` discovers only that folder, so
+-- forward discovery can never run it. It is a plan, not permission: it is run only on a written authorisation
+-- that names this file and the project, after the checks in docs/database-changes/S1.7-0010-payment-return-evidence.md
+-- → "Rollback plan", and only when forward-fixing is not possible — on TEST by the owner in the SQL editor or by
+-- the builder under the owner's scoped delegation, on PROD by the human owner only.
+-- It drops payment_return_verified(text). Down-SQL reverses schema, never data: it deletes nothing — the audit rows
+-- that function read stay as they are. The application keeps working through the same entry points: its read of the
+-- evidence then fails, which it treats as no evidence (no link — and, for an order under review that is no longer
+-- pending, a state S1.7 cannot reach, `uncertain`), so a reload withholds the link again from an order whose only
+-- payment's row is failed — the independent review's round 5, finding 1, reopens on reload only; a verified return
+-- still answers its order's page, on that request's own signature check.
+-- It is the first S1.7 down file to run, newest first: 0009's down file never runs while 0010 is applied.
+--
+-- The migration-ledger row is not touched here; the reversal is recorded afterwards with
+-- `supabase migration repair --status reverted 0010 --project-ref <REF>` for the same project, before any later
+-- re-apply.
+
+drop function if exists public.payment_return_verified(text);

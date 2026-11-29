@@ -25,7 +25,10 @@ import type {
   CheckoutStore,
   StoreResult,
 } from "@/lib/server/checkout/store";
-import { attemptHash } from "@/lib/server/checkout/tokens";
+import {
+  attemptHash,
+  deriveConfirmationToken,
+} from "@/lib/server/checkout/tokens";
 import {
   paymentsGate,
   type PaymentsConfig,
@@ -109,6 +112,10 @@ function paymentStore() {
       ok({ outcome: "confirmed", replayed: false }),
     ),
     returnState: vi.fn<PaymentStore["returnState"]>(async () => ok(null)),
+    // 0010: no verified return on record unless a case says so — never `true` by default.
+    returnVerified: vi.fn<PaymentStore["returnVerified"]>(async () =>
+      ok(false),
+    ),
     recordProviderCheck: vi.fn<PaymentStore["recordProviderCheck"]>(async () =>
       refused("unavailable"),
     ),
@@ -1215,6 +1222,83 @@ describe("verifyCheckoutReturn — what Razorpay's window reported, verified for
       throw new RangeError("not a token salt");
     });
     expect(await verify()).toEqual({ status: "unavailable" });
+  });
+
+  // The independent review's round 5, finding 1: a payment whose signed failure is on record keeps its row `failed` —
+  // 0009 records the verified return and flags the order (payment_state_conflict), and the counts then show no
+  // verified payment. The return's own verified signature is the signal: the order's original link, every time.
+  describe("a payment a signed failure left failed — the return still answers the order's page (round 5, finding 1)", () => {
+    const FAILED_ONLY = { reported: 0, authorized: 0, captured: 0, failed: 1 };
+    let token = "";
+    beforeEach(() => {
+      // The REAL derivation over the order's own salt: the link is the order's original one, not a double's constant.
+      deriveToken.mockImplementation(deriveConfirmationToken);
+      token = deriveConfirmationToken(ORDER_TOKEN_SECRET, SALT);
+    });
+    /** What 0009 answers once the return and the payment's signed failure are both on record. */
+    const failedAndFlagged = (overrides: Partial<ReturnState> = {}) =>
+      returned({
+        needsReview: true,
+        payments: FAILED_ONLY,
+        tokenHash: sha256Hex(token),
+        ...overrides,
+      });
+
+    it("the first return after the signed failure answers the order's own page — no evidence read, one record, nothing confirmed", async () => {
+      payments.returnState.mockResolvedValue(
+        ok(failedAndFlagged({ recorded: true })),
+      );
+      expect(await verify()).toEqual({
+        status: "verified",
+        order_path: `/order/${token}`,
+      });
+      expect(payments.returnState).toHaveBeenCalledTimes(1);
+      expect(payments.returnState).toHaveBeenCalledWith(
+        attemptHash(KEY),
+        PAYMENT_ID,
+      );
+      expect(payments.returnVerified).not.toHaveBeenCalled();
+      expect(deriveToken).toHaveBeenCalledWith(ORDER_TOKEN_SECRET, SALT);
+      confirmedNothing();
+      expect(report).not.toHaveBeenCalled();
+    });
+
+    it("its repeat — and a return repeated after the failure in the other arrival order — answers the same page", async () => {
+      payments.returnState.mockResolvedValue(
+        ok(failedAndFlagged({ recorded: false })),
+      );
+      const first = await verify();
+      expect(first).toEqual({
+        status: "verified",
+        order_path: `/order/${token}`,
+      });
+      expect(await verify()).toEqual(first);
+      expect(payments.returnVerified).not.toHaveBeenCalled();
+      confirmedNothing();
+    });
+
+    it("never bypasses the token check: a hash another secret made, or no salt, still gives no link", async () => {
+      payments.returnState.mockResolvedValue(
+        ok(failedAndFlagged({ tokenHash: sha256Hex("another-token") })),
+      );
+      expect(await verify()).toEqual({ status: "unavailable" });
+      expect(report).toHaveBeenCalledWith("[return] order link unavailable");
+      payments.returnState.mockResolvedValue(
+        ok(failedAndFlagged({ tokenSalt: null })),
+      );
+      expect(await verify()).toEqual({ status: "unavailable" });
+      expect(payments.returnVerified).not.toHaveBeenCalled();
+    });
+
+    it("a signature that is not Razorpay's still records nothing and gives no link, whatever the payment's row says", async () => {
+      payments.returnState.mockResolvedValue(ok(failedAndFlagged()));
+      expect(
+        await verify({ ...REPORT, razorpay_signature: "0".repeat(64) }),
+      ).toEqual({ status: "rejected" });
+      expect(payments.returnState).not.toHaveBeenCalled();
+      expect(payments.returnVerified).not.toHaveBeenCalled();
+      expect(deriveToken).not.toHaveBeenCalled();
+    });
   });
 
   it("an attempt read the database refuses is unavailable", async () => {

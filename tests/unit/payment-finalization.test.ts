@@ -71,6 +71,8 @@ const up6 = read("supabase/migrations/0006_payment_evidence.sql");
  * re-creates the provider check, the processor and the verified return, signatures unchanged (payment-observations.test.ts).
  */
 const up9 = read("supabase/migrations/0009_payment_observations.sql");
+/** 0010 adds the sixth function, the verified return's evidence (tests/unit/payment-return-evidence.test.ts). */
+const up10 = read("supabase/migrations/0010_payment_return_evidence.sql");
 
 /** The SQL without its comments; lines split on LF or CRLF. */
 function statementsOnly(sql: string): string {
@@ -747,6 +749,7 @@ describe("createPaymentStore — the database adapter", () => {
     await store.processEvent(EVENT_ROW);
     await store.returnState(HASH, "pay_PLACEHOLDER0001");
     await store.returnState(HASH, null);
+    await store.returnVerified(HASH);
     await store.recordProviderCheck(PA_ID, [
       LIVE,
       {
@@ -777,6 +780,7 @@ describe("createPaymentStore — the database adapter", () => {
         "payment_return_state",
         { p_attempt_hash: HASH, p_verified_payment_id: null },
       ],
+      ["payment_return_verified", { p_attempt_hash: HASH }],
       [
         "payment_record_provider_check",
         {
@@ -800,13 +804,15 @@ describe("createPaymentStore — the database adapter", () => {
       ],
       ["order_confirmation_view", { p_token_hash: HASH }],
     ]);
-    // The argument names are the ones the function's latest definition declares: 0009 re-created the event step, the
-    // provider check and the verified return, 0006 replaced the ledger step, 0005 holds the rest.
+    // The argument names are the ones the function's latest definition declares: 0010 added the return's evidence,
+    // 0009 re-created the event step, the provider check and the verified return, 0006 replaced the ledger step, 0005
+    // holds the rest.
     const latest: Record<string, string> = {
       payment_record_event: up6,
       payment_process_event: up9,
       payment_record_provider_check: up9,
       payment_return_state: up9,
+      payment_return_verified: up10,
       order_confirmation_view: up,
     };
     for (const [name, args] of rpc.mock.calls) {
@@ -906,6 +912,14 @@ describe("createPaymentStore — the database adapter", () => {
       },
     });
 
+    // 0010: the return's evidence is a plain boolean, either way.
+    expect(
+      await createPaymentStore(answering(true)).returnVerified(HASH),
+    ).toEqual({ ok: true, value: true });
+    expect(
+      await createPaymentStore(answering(false)).returnVerified(HASH),
+    ).toEqual({ ok: true, value: false });
+
     const row = await createPaymentStore(answering(VIEW)).confirmationView(
       HASH,
     );
@@ -925,6 +939,10 @@ describe("createPaymentStore — the database adapter", () => {
       value: null,
     });
     expect(await store.confirmationView(HASH)).toEqual({
+      ok: true,
+      value: null,
+    });
+    expect(await store.returnVerified(HASH)).toEqual({
       ok: true,
       value: null,
     });
@@ -966,6 +984,7 @@ describe("createPaymentStore — the database adapter", () => {
         await store.recordEvent("evt_1", "payment.captured", {}, BYTES),
         await store.processEvent(EVENT_ROW),
         await store.returnState(HASH, null),
+        await store.returnVerified(HASH),
         await store.recordProviderCheck(PA_ID, [LIVE]),
         await store.confirmationView(HASH),
       ];
@@ -986,6 +1005,10 @@ describe("createPaymentStore — the database adapter", () => {
       refusal: "unavailable",
     });
     expect(await store.confirmationView(HASH)).toEqual({
+      ok: false,
+      refusal: "unavailable",
+    });
+    expect(await store.returnVerified(HASH)).toEqual({
       ok: false,
       refusal: "unavailable",
     });
@@ -1066,6 +1089,22 @@ describe("createPaymentStore — the database adapter", () => {
         payment_hold: null,
       },
     ],
+    // 0010: the return's evidence is a boolean or nothing — a string, a number or an object is never read as "true".
+    [
+      "a return's evidence written as text",
+      (store) => store.returnVerified(HASH),
+      "true",
+    ],
+    [
+      "a return's evidence written as a number",
+      (store) => store.returnVerified(HASH),
+      1,
+    ],
+    [
+      "a return's evidence wrapped in an object",
+      (store) => store.returnVerified(HASH),
+      { payment_return_verified: true },
+    ],
   ])(
     "an answer with %s is unavailable — never a guess",
     async (_label, call, data) => {
@@ -1077,13 +1116,13 @@ describe("createPaymentStore — the database adapter", () => {
   );
 });
 
-describe("privilegedPaymentStore — only the order page's read is bounded (src/lib/server/payments/client.ts)", () => {
+describe("privilegedPaymentStore — only the two pure reads are bounded (src/lib/server/payments/client.ts)", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     fakeClient.calls.length = 0;
   });
 
-  it("gives order_confirmation_view a 5-second abort signal and every write none — a write cut off has an outcome nobody knows", async () => {
+  it("gives order_confirmation_view and the return's evidence (0010) a 5-second abort signal and every write none — a write cut off has an outcome nobody knows", async () => {
     const timeout = vi.spyOn(AbortSignal, "timeout");
     const store = privilegedPaymentStore();
     expect(store).not.toBeNull();
@@ -1098,6 +1137,7 @@ describe("privilegedPaymentStore — only the order page's read is bounded (src/
     );
     await store.processEvent(uuid);
     await store.returnState("b".repeat(64), "pay_PLACEHOLDER0001");
+    await store.returnVerified("c".repeat(64));
     await store.recordProviderCheck(uuid, [
       {
         id: "pay_PLACEHOLDER0001",
@@ -1113,10 +1153,15 @@ describe("privilegedPaymentStore — only the order page's read is bounded (src/
       ["payment_record_event", false],
       ["payment_process_event", false],
       ["payment_return_state", false],
+      // 0010: a pure read — cut off, it is no evidence and no link, never a held reload.
+      ["payment_return_verified", true],
       ["payment_record_provider_check", false],
     ]);
     expect(ORDER_READ_TIMEOUT_MS).toBe(5000);
-    expect(timeout.mock.calls).toEqual([[ORDER_READ_TIMEOUT_MS]]);
+    expect(timeout.mock.calls).toEqual([
+      [ORDER_READ_TIMEOUT_MS],
+      [ORDER_READ_TIMEOUT_MS],
+    ]);
   });
 
   it("an aborted read is 'unavailable' — the page's temporary error, never a missing order", async () => {

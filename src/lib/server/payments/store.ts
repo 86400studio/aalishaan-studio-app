@@ -22,8 +22,9 @@ import type { RpcCall } from "../checkout/store";
 /**
  * The payments' database adapter — S1.7 (supabase/migrations/0005_payment_finalization.sql and
  * 0006_payment_evidence.sql; docs/database-changes/S1.7-0005-payment-finalization.md and
- * S1.7-0006-payment-evidence.md). Five calls, one per payment function, each one PostgREST request and therefore one
- * transaction. Nothing else in the payment code touches a table: no `.from(…)`, no separate writes — the
+ * S1.7-0006-payment-evidence.md). Six calls, one per payment function (the sixth, `payment_return_verified`, is
+ * 0010's read — docs/database-changes/S1.7-0010-payment-return-evidence.md), each one PostgREST request and therefore
+ * one transaction. Nothing else in the payment code touches a table: no `.from(…)`, no separate writes — the
  * confirmation of an order is `payment_process_event` and nothing beside it.
  *
  * - The ledger step is given the verified delivery's exact bytes beside its parse (0006): the bytes are the
@@ -180,6 +181,15 @@ export type PaymentStore = {
     verifiedPaymentId: string | null,
   ) => Promise<PaymentResult<ReturnState | null>>;
   /**
+   * 0010: whether a verified Checkout return stands on record for an attempt's order — the audit row the return
+   * writes, once per payment, after the server verified Checkout's signature — whatever that payment's status is now.
+   * What the order's link may rest on when no payment of the order is reported, authorised or captured (a signed
+   * failure leaves the row failed). `null` when no such attempt exists. A read only.
+   */
+  returnVerified: (
+    attemptHash: string,
+  ) => Promise<PaymentResult<boolean | null>>;
+  /**
    * What the provider's API shows for an order: EVERY live payment it listed (one or more, distinct ids), each with
    * its observed amount and currency. Exactly one, matching the stored intent: the hold. More than one, or money that
    * is not the stored intent: a review no capture clears. Never a confirmation.
@@ -283,6 +293,13 @@ export function createPaymentStore(rpc: RpcCall): PaymentStore {
           recorded: row.recorded,
           serverTime: row.server_time,
         }),
+      ),
+    returnVerified: (attemptHash) =>
+      call(
+        "payment_return_verified",
+        { p_attempt_hash: attemptHash },
+        z.boolean(),
+        (row) => row,
       ),
     recordProviderCheck: (paymentAttemptId, payments) =>
       required(

@@ -50,9 +50,14 @@ describe("supabase/migrations — forward discovery", () => {
     // each kept and read, whichever came first. 0005–0008 are applied on TEST and never edited — the next free number
     // again (S1.8's planned migration moves on to 0010).
     ["0009_payment_observations.sql", "0009", "payment_observations"],
+    // S1.7, after the independent review's round 5: the order link a verified return earns is found again on a later
+    // read, whatever that payment's status is by then — a read of its own, since the deployed readers of the return's
+    // answer are strict. 0005–0009 are applied on TEST and never edited — the next free number again (S1.8's planned
+    // migration moves on to 0011).
+    ["0010_payment_return_evidence.sql", "0010", "payment_return_evidence"],
   ] as const;
 
-  it("holds exactly the S0.2 baseline, the two S1.1 migrations, the S1.2 migration, the S1.6 migration and the five S1.7 migrations under the roadmap's names", () => {
+  it("holds exactly the S0.2 baseline, the two S1.1 migrations, the S1.2 migration, the S1.6 migration and the six S1.7 migrations under the roadmap's names", () => {
     expect(files).toEqual(EXPECTED.map(([file]) => file));
   });
 

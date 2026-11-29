@@ -178,6 +178,11 @@ function doubles(): Doubles {
         serverTime: NOW,
       },
     })),
+    // 0010: no verified return on record — never `true` by default, so no case here gains a link it did not have.
+    returnVerified: vi.fn<PaymentStore["returnVerified"]>(async () => ({
+      ok: true,
+      value: false,
+    })),
     recordProviderCheck: vi.fn<PaymentStore["recordProviderCheck"]>(
       async () => ({ ok: false, refusal: "unavailable" }),
     ),

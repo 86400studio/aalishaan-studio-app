@@ -500,6 +500,7 @@ function doubles(views: View[], arranged: Arranged = {}) {
     recordEvent: step("recordEvent", () => DOWN),
     processEvent: step("processEvent", () => DOWN),
     returnState: step("returnState", () => DOWN),
+    returnVerified: step("returnVerified", () => DOWN),
     recordProviderCheck: step("hold", () => arranged.hold ?? HOLD),
     confirmationView: step("read", () => {
       const view = views[Math.min(made.reads, views.length - 1)];

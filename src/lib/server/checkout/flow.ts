@@ -109,8 +109,11 @@ import {
  * whether or not new orders are being taken.
  *
  * The confirmation token is issued with the order (salt and hash, D-61). It leaves the server only as the path of
- * the order's page, and only once a verified signature stands on record for the order: the verified return, or a
- * signed event that recorded a payment. It is derived again each time — never stored, never logged.
+ * the order's page, and only once a verified payment signal stands on record for the order: the order is confirmed;
+ * a payment of it is authorised or captured by a signed event, or reported by a verified Checkout return and not
+ * moved since; or a verified Checkout return of it is on record (0010 — the independent review's round 5, finding 1),
+ * whatever that payment's status is now. A signed failure alone gives none. It is derived again each time — never
+ * stored, never logged.
  * Logs receive enumerated codes only — never a field, a key, a token, an id or an upstream body.
  */
 
@@ -196,20 +199,81 @@ type Step = {
 const UNAVAILABLE: CheckoutActionResult = { status: "unavailable" };
 
 /**
- * The path of the order's page — or null. Given only once a verified signature stands on record for the order (it
- * is confirmed, or one of its payments was reported by a verified return or recorded by a signed event), and only
- * when the token derived now is the one the order was issued with (the stored hash): a deployment whose order-link
- * secret is not the issuing one gives no link rather than a dead one.
+ * What a verified Checkout return left on record for the attempt's order (0010): the audit row the return writes
+ * (`verified`), none (`absent`), or a read that was refused, failed or found no attempt (`unknown` — no evidence).
  */
-function orderPathFor(
+type ReturnEvidence = "verified" | "absent" | "unknown";
+
+/**
+ * Where the evidence of a verified Checkout return comes from, for an order whose payments the counts cannot show as
+ * a verified signal — S1.7, after the independent review's round 5, finding 1: a signed failure leaves the payment's
+ * row `failed`, before the return or after it, so the order's counts say nothing of the return.
+ *   - `VERIFIED_IN_THIS_REQUEST` — passed by `verifyCheckoutReturn` only: Checkout's signature verified in this very
+ *     request, over the provider order id the server stored and the payment id, and the database accepted the report
+ *     (0009 keeps the return's audit row, which a later reload reads). No read is made.
+ *   - a reader — every other site: one read of `payment_return_verified` per request (`evidenceOnRecord`), made only
+ *     where a link, or the confirming-or-held answer, depends on it, and remembered.
+ */
+const VERIFIED_IN_THIS_REQUEST = { kind: "this_request" } as const;
+type EvidenceSource =
+  | typeof VERIFIED_IN_THIS_REQUEST
+  | { kind: "on_record"; read: () => Promise<ReturnEvidence> };
+
+/** The read of the return's evidence for this request's attempt: made at most once, and only when asked for. */
+function evidenceOnRecord(payments: PaymentStore, step: Step): EvidenceSource {
+  let answer: Promise<ReturnEvidence> | null = null;
+  const read = async (): Promise<ReturnEvidence> => {
+    const evidence = await payments.returnVerified(step.attemptHash);
+    if (!evidence.ok) {
+      step.deps.report(
+        `[checkout] return evidence unread (${evidence.refusal})`,
+      );
+      return "unknown";
+    }
+    if (evidence.value === null) {
+      // The attempt was read a moment ago: an answer of "no such attempt" now is no evidence, and worth a code.
+      step.deps.report("[checkout] return evidence missing");
+      return "unknown";
+    }
+    return evidence.value ? "verified" : "absent";
+  };
+  return {
+    kind: "on_record",
+    read: () => {
+      if (answer === null) answer = read();
+      return answer;
+    },
+  };
+}
+
+/** True when the order's own counts show a verified payment signal — the evidence of a return is then not asked. */
+function signalOfCounts(order: ReturnState): boolean {
+  const { reported, authorized, captured } = order.payments;
+  return (
+    order.paymentStatus === "captured" || reported + authorized + captured > 0
+  );
+}
+
+/**
+ * The path of the order's page — or null. Given only once a verified payment signal stands on record for the order:
+ * it is confirmed; or a payment of it is authorised or captured by a signed event, or reported by a verified Checkout
+ * return and not moved since; or — the counts showing none of these — a verified Checkout return of it stands on
+ * record (`source`), whatever that payment's status is now (round 5, finding 1). A signed failure alone gives none.
+ * And only when the token derived now is the one the order was issued with (the stored hash): a deployment whose
+ * order-link secret is not the issuing one gives no link rather than a dead one.
+ */
+async function orderPathFor(
   order: ReturnState,
+  source: EvidenceSource,
   orderTokenSecret: string,
   deps: Pick<FlowDependencies, "deriveToken">,
-): string | null {
-  const { reported, authorized, captured } = order.payments;
-  const verified =
-    order.paymentStatus === "captured" || reported + authorized + captured > 0;
-  if (!verified || order.tokenSalt === null || order.tokenHash === null)
+): Promise<string | null> {
+  if (order.tokenSalt === null || order.tokenHash === null) return null;
+  if (
+    !signalOfCounts(order) &&
+    source.kind !== "this_request" &&
+    (await source.read()) !== "verified"
+  )
     return null;
   try {
     const token = deps.deriveToken(orderTokenSecret, order.tokenSalt);
@@ -228,32 +292,51 @@ function orderPathFor(
  * known, never as verified, so the order's own read cannot say money moved; the independent review's round 2,
  * finding 3: such a review is never "held" beside a usable form, and nothing asks Razorpay again), while a hold
  * stands, and whenever a payment stands on record for it (reported by a verified return, authorised or captured by a
- * signed event — round 1, finding 1). Null otherwise: the caller decides (`notPayable` answers `held`).
+ * signed event — round 1, finding 1). Since 0010 (round 5, finding 1), an order under review that is no longer pending,
+ * with no signal in its counts, is `confirming` too when a verified return of it stands on record, whatever that
+ * payment's status is now — asked only for a linked attempt, the only kind a return can have; a read that fails is
+ * `uncertain`, never `held` beside a usable form. No S1.7 function writes such a status (only `captured`): this keeps
+ * a return and a later reload of such an order saying the same thing once S1.8's expiry does. Null otherwise: the
+ * caller decides (`notPayable` answers `held`). The order's link is `orderPathFor`'s.
  */
-function standingOfOrder(
+async function standingOfOrder(
   order: ReturnState,
   linked: boolean,
   step: Step,
-): CheckoutActionResult | null {
+  source: EvidenceSource,
+): Promise<CheckoutActionResult | null> {
+  const path = () =>
+    orderPathFor(order, source, step.config.orderTokenSecret, step.deps);
   if (order.paymentStatus === "captured")
     return {
       status: "confirmed",
       order_number: order.orderNumber,
-      order_path: orderPathFor(order, step.config.orderTokenSecret, step.deps),
+      order_path: await path(),
     };
+  if (!order.needsReview) return null;
   const { reported, authorized, captured } = order.payments;
   if (
-    order.needsReview &&
-    ((order.paymentStatus === "pending" &&
+    (order.paymentStatus === "pending" &&
       (linked || order.paymentHold !== null)) ||
-      reported + authorized + captured > 0)
+    reported + authorized + captured > 0
   )
     return {
       status: "confirming",
       order_number: order.orderNumber,
-      order_path: orderPathFor(order, step.config.orderTokenSecret, step.deps),
+      order_path: await path(),
     };
-  return null;
+  // Under review, no longer pending (S1.7 writes no such status yet — only `captured`), with no payment signal in
+  // the counts: a verified return on record still stands for a payment the customer made, as a reported one would.
+  if (!linked) return null;
+  const evidence =
+    source.kind === "this_request" ? "verified" : await source.read();
+  if (evidence === "unknown") return { status: "uncertain" };
+  if (evidence === "absent") return null;
+  return {
+    status: "confirming",
+    order_number: order.orderNumber,
+    order_path: await path(),
+  };
 }
 
 /**
@@ -276,9 +359,12 @@ async function notPayable(
   if (!found.ok || found.value === null) return unread;
   const order = found.value;
   return (
-    standingOfOrder(order, state.providerOrderState === "linked", step) ?? {
-      status: "held",
-    }
+    (await standingOfOrder(
+      order,
+      state.providerOrderState === "linked",
+      step,
+      evidenceOnRecord(payments, step),
+    )) ?? { status: "held" }
   );
 }
 
@@ -473,12 +559,16 @@ async function relaunch(
       const found = await payments.returnState(step.attemptHash, null);
       if (!found.ok || found.value === null) return { status: "uncertain" };
       const order = found.value;
+      // The evidence of a return is read only where the link or the answer depends on it — never for a launch: an
+      // audit row is permanent, so it must never keep an order a person cleared from being paid (round 5).
+      const source = evidenceOnRecord(payments, step);
       if (order.payments.reported > 0)
         return {
           status: "confirming",
           order_number: order.orderNumber,
-          order_path: orderPathFor(
+          order_path: await orderPathFor(
             order,
+            source,
             step.config.orderTokenSecret,
             step.deps,
           ),
@@ -488,7 +578,7 @@ async function relaunch(
       // An order whose fulfilment no longer awaits its payment (cancelled, on hold) is not payable from here whatever
       // its payment status says — the finalizer would only flag the payment (0005: order_not_payable) — and it is
       // never "expired" either (the review of 2026-11-26, finding 5).
-      const standing = standingOfOrder(order, true, step);
+      const standing = await standingOfOrder(order, true, step, source);
       if (standing !== null) return standing;
       if (
         order.paymentStatus !== "pending" ||
@@ -519,14 +609,16 @@ async function relaunch(
       const found = await payments.returnState(step.attemptHash, null);
       if (!found.ok || found.value === null) return { status: "uncertain" };
       const order = found.value;
+      const source = evidenceOnRecord(payments, step);
       return (
-        standingOfOrder(order, true, step) ??
+        (await standingOfOrder(order, true, step, source)) ??
         (order.paymentStatus === "pending"
           ? {
               status: "confirming",
               order_number: order.orderNumber,
-              order_path: orderPathFor(
+              order_path: await orderPathFor(
                 order,
+                source,
                 step.config.orderTokenSecret,
                 step.deps,
               ),
@@ -798,7 +890,15 @@ export async function verifyCheckoutReturn(
   }
   if (recorded.value === null) return RETURN_REJECTED;
 
-  const path = orderPathFor(recorded.value, config.orderTokenSecret, deps);
+  // The signal is this request's own: Checkout's signature verified above over the STORED provider order id, and the
+  // database accepted the report — even when the payment's row reads `failed` (a signed failure before this return:
+  // round 5, finding 1), which the counts cannot show. 0009 keeps the return's row, which a later reload reads (0010).
+  const path = await orderPathFor(
+    recorded.value,
+    VERIFIED_IN_THIS_REQUEST,
+    config.orderTokenSecret,
+    deps,
+  );
   if (path === null) {
     deps.report("[return] order link unavailable");
     return RETURN_UNAVAILABLE;
