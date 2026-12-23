@@ -205,7 +205,7 @@ These appear in the prototype only as "To be confirmed", "pending" or sample val
 | Razorpay / Shiprocket account configuration | Connections cards read "Not configured" until a demo outcome is recorded (the cards read `providerChecks`, not the seeded `connections` values — 'Simulation only' for Razorpay and Shiprocket, 'Sender/provider input needed' for Email — which the final Admin never displays; `prototype/admin/workspace-admin.js` line 36, `state.js` line 24); no provider is contacted | OI-08 | S1.7, S2.4, S2.9, S2.16 (synthetic / test mode) → S3.3 |
 | Waiting-list customer copy — capacity notice title / body / button, success line, resume-link states, reopening-email subject; the checkout payment-policy line; the two FAQ entries; the privacy and cookies sentences | Drafted in prototype E10 (`prototype/shared/intake-e10.js`, `prototype/admin/e10-additions.js`, `prototype/scripts/checkout-r9.cjs`, `prototype/scripts/build-pending.cjs`) — **draft, not approved copy** | NS-12–NS-15 (owner approval) | S1.3 / S1.6 (payment line, FAQ, policy sentences), S2.21 → S3.1 |
 | Waiting-list retention period | The prototype's Waiting list notice says 90 days — a lean | OI-10 | S2.21 → S3.1 |
-| Production domain | `[DOMAIN]` placeholder | D-04 | S3.3 / S3.4 |
+| ~~Production domain~~ — supplied 2026-12-23 (§7); still open: www or the plain address | `[DOMAIN]` placeholder | D-04 | S3.3 / S3.4 |
 | Charsen display font licence | "Demo for Personal Use" | D-13 | S3.1 (flagged from S1.3) |
 
 ## 12. Change log
