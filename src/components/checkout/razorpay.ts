@@ -68,11 +68,17 @@ export async function loadRazorpayCheckout(): Promise<void> {
     throw new Error("Checkout.js did not define its constructor");
 }
 
-/** The options the window is opened with: the server's launch, the typed prefill (or none) and the callbacks. */
+/**
+ * The options the window is opened with: the server's launch, the typed prefill (or none) and the callbacks — and,
+ * since S1.8, the time left to pay (D-20): Razorpay closes the window when the order's deadline arrives, so that a
+ * payment is not started for an order the expiry job is about to close. It narrows the race; it does not decide it —
+ * a payment that arrives late is reviewed by a person, whatever the window did (0009).
+ */
 export function paymentWindowOptions(
   launch: CheckoutLaunch,
   prefill: CheckoutPrefill | null,
   events: PaymentWindowEvents,
+  remainingMs: number,
 ): RazorpayCheckoutOptions {
   return {
     key: launch.key_id,
@@ -91,6 +97,7 @@ export function paymentWindowOptions(
             method: prefill.method,
           },
         }),
+    timeout: Math.max(1, Math.floor(remainingMs / 1000)),
     handler: (response) => events.onReported(paymentReportOf(response)),
     modal: { ondismiss: () => events.onDismissed() },
   };
@@ -101,12 +108,13 @@ export function openPaymentWindow(
   launch: CheckoutLaunch,
   prefill: CheckoutPrefill | null,
   events: PaymentWindowEvents,
+  remainingMs: number,
 ): boolean {
   const Razorpay = typeof window === "undefined" ? undefined : window.Razorpay;
   if (typeof Razorpay !== "function") return false;
   try {
     const checkout = new Razorpay(
-      paymentWindowOptions(launch, prefill, events),
+      paymentWindowOptions(launch, prefill, events, remainingMs),
     );
     checkout.on("payment.failed", () => events.onFailed());
     checkout.open();

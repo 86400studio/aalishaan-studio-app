@@ -55,9 +55,11 @@ describe("supabase/migrations — forward discovery", () => {
     // answer are strict. 0005–0009 are applied on TEST and never edited — the next free number again (S1.8's planned
     // migration moves on to 0011).
     ["0010_payment_return_evidence.sql", "0010", "payment_return_evidence"],
+    // S1.8: the worker's claims, the message log, the private receipts and the expiry of unpaid orders.
+    ["0011_messages.sql", "0011", "messages"],
   ] as const;
 
-  it("holds exactly the S0.2 baseline, the two S1.1 migrations, the S1.2 migration, the S1.6 migration and the six S1.7 migrations under the roadmap's names", () => {
+  it("holds exactly the S0.2 baseline, the two S1.1 migrations, the S1.2 migration, the S1.6 migration, the six S1.7 migrations and the S1.8 migration under the roadmap's names", () => {
     expect(files).toEqual(EXPECTED.map(([file]) => file));
   });
 

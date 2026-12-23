@@ -1147,7 +1147,7 @@ describe("form memory and the payment window (src/components/checkout/)", () => 
       contact: "9876543210",
       method: "upi",
     };
-    const options = paymentWindowOptions(LAUNCH, prefill, events);
+    const options = paymentWindowOptions(LAUNCH, prefill, events, 90_999);
     expect(options).toMatchObject({
       key: LAUNCH.key_id,
       order_id: LAUNCH.provider_order_id,
@@ -1167,7 +1167,11 @@ describe("form memory and the payment window (src/components/checkout/)", () => 
       "name",
       "order_id",
       "prefill",
+      "timeout",
     ]);
+    // S1.8: the window ends with the time left to pay, in whole seconds — never zero, which would mean no limit.
+    expect(options.timeout).toBe(90);
+    expect(paymentWindowOptions(LAUNCH, null, events, 400).timeout).toBe(1);
     // S1.7: the handler hands on exactly the payment id and the signature. The order id Razorpay sends back with
     // them is never read: the server verifies against the one it stored.
     const signature = "a".repeat(64);
@@ -1215,9 +1219,9 @@ describe("form memory and the payment window (src/components/checkout/)", () => 
     options.modal?.ondismiss?.();
     expect(events.onDismissed).toHaveBeenCalledTimes(1);
     // After a reload nothing was typed in the page: nothing is prefilled.
-    expect(paymentWindowOptions(LAUNCH, null, events)).not.toHaveProperty(
-      "prefill",
-    );
+    expect(
+      paymentWindowOptions(LAUNCH, null, events, 90_000),
+    ).not.toHaveProperty("prefill");
     expect(RAZORPAY_CHECKOUT_SRC).toBe(
       "https://checkout.razorpay.com/v1/checkout.js",
     );
@@ -1439,9 +1443,11 @@ describe("the checkout page's sources — what is stored, loaded and left out", 
     // Razorpay's window is opened in one place, with the launch of the hold it is opened for.
     expect(form).not.toMatch(/do:\s*"launch"/);
     expect(form.match(/openPaymentWindow\(/g)).toHaveLength(1);
-    expect(form).toContain(
-      "const opened = openPaymentWindow(target.launch, target.prefill, {",
+    expect(form).toMatch(
+      /const opened = openPaymentWindow\(\s*target\.launch,\s*target\.prefill,\s*\{/,
     );
+    // S1.8: the window is given the time left before the deadline, by the same clock that decides whether it opens.
+    expect(form).toContain("millisecondsToDeadline(target, Date.now()),");
     // releaseExpired is called in one place only: a launch the server has just given that is already past its
     // deadline as its first window is to open (openWindow) — never at a deadline, a re-open or a press.
     expect(form.match(/releaseExpired\(\)/g)).toHaveLength(1);
@@ -2236,6 +2242,29 @@ describe("the order that holds the page (src/components/checkout/held-order.ts)"
       expect(callbacks.match(/if \(!stillOffered\(\)\) return;/g)).toHaveLength(
         2,
       );
+    });
+
+    it("a window that closes or fails after an answer closed the page to paying leaves that answer's line where it is", () => {
+      const form = readFileSync(
+        path.join(
+          fileURLToPath(new URL("../../", import.meta.url)),
+          "src/components/checkout/checkout-form.tsx",
+        ),
+        "utf8",
+      ).replace(/\r\n/g, "\n");
+      const callbacks = form.slice(
+        form.indexOf("const opened = openPaymentWindow("),
+        form.indexOf("if (opened) {"),
+      );
+      // S1.8: Razorpay's window closes itself at the deadline, when "please do not pay again" may just have been said.
+      expect(callbacks).toMatch(
+        /onFailed: \(\) => \{\s*if \(!stillOffered\(\)\) return;\s*if \(!blockedNow\.current\) setNotice\(\{ id: "paymentFailed" \}\);\s*\}/,
+      );
+      expect(callbacks).toMatch(
+        /onDismissed: \(\) => \{\s*if \(!stillOffered\(\)\) return;\s*if \(blockedNow\.current\) setFocusRequest\(\(count\) => count \+ 1\);\s*else announce\(\{ id: "dismissed", orderNumber \}\);\s*\}/,
+      );
+      // The two callbacks have no other line to say.
+      expect(callbacks.match(/setNotice\(|announce\(/g)).toHaveLength(3);
     });
   });
 

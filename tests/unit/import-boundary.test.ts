@@ -44,7 +44,7 @@ const USE_CLIENT = '"use client";\n';
  * webhook secret; a test below checks each is covered).
  */
 const SERVER_ONLY_NAMES =
-  "SUPABASE_SECRET_KEY|S0_2_PROOF_TOKEN|SUPABASE_(?:TEST|PROD)_PROJECT_REF|UPSTASH_REDIS_REST_(?:URL|TOKEN)|CATALOGUE_REVALIDATION_SECRET|SALES_MODE|RAZORPAY_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET|ORDER_TOKEN_SECRET|TURNSTILE_SECRET_KEY";
+  "SUPABASE_SECRET_KEY|S0_2_PROOF_TOKEN|SUPABASE_(?:TEST|PROD)_PROJECT_REF|UPSTASH_REDIS_REST_(?:URL|TOKEN)|CATALOGUE_REVALIDATION_SECRET|SALES_MODE|RAZORPAY_KEY_SECRET|RAZORPAY_WEBHOOK_SECRET|ORDER_TOKEN_SECRET|TURNSTILE_SECRET_KEY|CRON_SECRET|EMAIL_API_KEY|EMAIL_FROM_ADDRESS|EMAIL_TEST_RECIPIENT";
 const SERVER_ONLY_READ = new RegExp(
   `process\\.env(?:\\.|\\[\\s*["'\`])(?:${SERVER_ONLY_NAMES})\\b|\\{[^}]*\\b(?:${SERVER_ONLY_NAMES})\\b[^}]*\\}\\s*=\\s*process\\.env`,
 );
@@ -459,6 +459,14 @@ describe(
         expect(names).toContain(name);
       // S1.7: the webhook's own secret — never the API key secret, and never read outside src/lib/server.
       expect(names).toContain("RAZORPAY_WEBHOOK_SECRET");
+      // S1.8: the worker's secret and what the email needs.
+      for (const name of [
+        "CRON_SECRET",
+        "EMAIL_API_KEY",
+        "EMAIL_FROM_ADDRESS",
+        "EMAIL_TEST_RECIPIENT",
+      ])
+        expect(names).toContain(name);
       const mirrored = new RegExp(`^(?:${SERVER_ONLY_NAMES})$`);
       for (const name of names) {
         expect(name, "mirrored by the sweep").toMatch(mirrored);
@@ -517,7 +525,7 @@ describe("transitive protection — the marker the bundler enforces", () => {
     name.endsWith(".ts"),
   );
 
-  it("has the expected checkout and payments server modules, and no other folder", () => {
+  it("has the expected modules in each server folder, and no other folder", () => {
     expect(checkoutFiles.sort()).toEqual([
       "flow.ts",
       "gate.ts",
@@ -537,7 +545,51 @@ describe("transitive protection — the marker the bundler enforces", () => {
         .filter((entry) => entry.isDirectory())
         .map((entry) => entry.name)
         .sort(),
-    ).toEqual(["checkout", "payments"]);
+    ).toEqual(["checkout", "email", "jobs", "payments", "receipts"]);
+  });
+
+  // S1.8: the worker, the email it sends and the receipts it makes.
+  const WORKER_MODULES = {
+    email: ["config.ts", "confirmation-template.ts", "resend.ts"],
+    jobs: ["route.ts", "store.ts", "tasks.ts", "worker.ts"],
+    receipts: ["pdf.tsx", "read.ts", "storage.ts"],
+  };
+  it.each(Object.entries(WORKER_MODULES))(
+    '%s/ holds exactly its modules, and each starts with import "server-only"',
+    (folder, names) => {
+      const dir = path.join(serverDir, folder);
+      expect(
+        readdirSync(dir)
+          .filter((name) => /\.tsx?$/.test(name))
+          .sort(),
+      ).toEqual(names);
+      for (const name of names)
+        expect(
+          readFileSync(path.join(dir, name), "utf8")
+            .trimStart()
+            .startsWith('import "server-only";'),
+          `${folder}/${name}`,
+        ).toBe(true);
+    },
+  );
+
+  it("the email's values and the worker's secret are each read in one place", () => {
+    const readers = (name: string) =>
+      (readdirSync(path.join(ROOT, "src"), { recursive: true }) as string[])
+        .filter((file) => /\.tsx?$/.test(file))
+        .filter((file) =>
+          readFileSync(path.join(ROOT, "src", file), "utf8").includes(
+            `process.env.${name}`,
+          ),
+        )
+        .map(toPosix);
+    for (const name of [
+      "EMAIL_API_KEY",
+      "EMAIL_FROM_ADDRESS",
+      "EMAIL_TEST_RECIPIENT",
+    ])
+      expect(readers(name), name).toEqual(["lib/server/email/config.ts"]);
+    expect(readers("CRON_SECRET")).toEqual(["lib/server/jobs/route.ts"]);
   });
 
   it.each(checkoutFiles)(

@@ -8,11 +8,12 @@
  * "Artwork subtotal", "Shipping & tax" / "To be confirmed", "Amount paid") and the help line. The panel's heading is
  * the checkout summary's ("Your order", prototype/pages/checkout/index.html:40).
  *
- * What it leaves for the sprints that make it true: the receipt printer and paper, "Your order receipt", the thanks
- * line and the contact lines, "Download receipt (PDF)" and "Print / Save PDF" (S1.8 — the receipt and its PDF); the
- * journey section, whose first step promises an email (S1.8 — the confirmation email); "Track your artwork →"
- * (S1.9 — until then `/track` looks nothing up). Never ported: the sample order and its wording, the browser-stored
- * preview, the page's no-JavaScript line.
+ * What S1.8 adds, verbatim too: the receipt ("Your order receipt", its lines, the thanks, "Download receipt (PDF)",
+ * "Print / Save PDF" and the printer's status lines) and the journey section, whose first step promises the
+ * confirmation email S1.8 sends (its strings are Home's: src/content/public/home.ts `JOURNEY`).
+ *
+ * What it leaves for the sprint that makes it true: "Track your artwork →" (S1.9 — until then `/track` looks nothing
+ * up). Never ported: the sample order and its wording, the browser-stored preview, the page's no-JavaScript line.
  *
  * The frozen page has one state — a sample success. The page's other states, its title and its status lines have no
  * approved source: each carries an NS-PROPOSED note for docs/content/new-strings.md (NS-05's S1.7 half, NS-06 and
@@ -43,6 +44,34 @@ export const ORDER_PANEL = {
   toBeConfirmed: "To be confirmed",
   /** commerce-r9.js:29 — shown only for a confirmed order that is not a test order: the verified captured amount. */
   amountPaid: "Amount paid",
+} as const;
+
+/**
+ * The receipt of a confirmed order, on the page and in its PDF — S1.8, approved prototype copy: prototype/shared/
+ * commerce-r9.js:29–35 and prototype/pages/order/demo/index.html:30. Never ported: "Sample order · No payment
+ * collected", "₹0 · Sample", "Sample receipt" and "Not checked".
+ */
+export const ORDER_RECEIPT = {
+  brand: "Aalishaan Studio",
+  heading: "Your order receipt",
+  paymentMethod: "Payment method: ",
+  pincode: "Delivery PIN: ",
+  thanks: "Thank you for making room for art.",
+  /** The printer's status line: as the page arrives, while the paper feeds, and once it has. */
+  printing: "Printing your receipt…",
+  ready: "Your receipt is ready",
+  print: "Print / Save PDF",
+  pdf: {
+    download: "Download receipt (PDF)",
+    preparing: "Preparing PDF…",
+    failed: "The PDF could not be created. Please use Print / Save PDF.",
+    /**
+     * NS-48 — NS-PROPOSED (technical, D-24): the page has asked for a while and the file is still not there, or the
+     * page cannot ask because there is no JavaScript.
+     */
+    waiting:
+      "The PDF is not ready yet. Open this page again later to download it.",
+  },
 } as const;
 
 /** prototype/scripts/build-shop-flow.cjs:7 — the help line under the page. */

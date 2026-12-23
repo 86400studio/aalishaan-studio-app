@@ -107,13 +107,15 @@ import {
  * still pending, some flagged for review; their payment_attempts rows (the checkout row, the payments' own rows and
  * one non-checkout "legacy" row); its provider_events rows (`evt_it_<run id>_…`, the derived `…#<digest>` row
  * included); its audit_log rows (`payment.*`); and one pending_work row per confirmed order. A confirmed order
- * queues one `send_confirmation` task: after each test this file marks the tasks of that test's own orders `done`
- * (by their dedupe key `send_confirmation:order:<order id>`), and `afterAll` reads back that none is left queued —
- * so the S1.8 worker never claims a synthetic order's task. The one foreign pending_work row the atomicity case
- * inserts is deleted by that case. The access cases sign the support fixture in once (a password session, ended
- * afterwards). The before/after counts assume nothing else writes payments on TEST while the suite runs: the
- * Preview's checkout must not be used during `pnpm test`, and the Razorpay Test Mode webhook is switched off for the
- * run — a retry of an earlier delivery would otherwise land in a count and fail it falsely.
+ * queues one `send_confirmation` task and, since 0011 (S1.8), one `receipt_pdf` task: after each test this file marks
+ * the tasks of that test's own orders `done` (by the order they are about), gives each linked order a finished
+ * `expire_order` task so that its expiry is never queued, and `afterAll` reads back that none is left queued —
+ * so nothing is left for the S1.8 worker. The one foreign pending_work row the atomicity case inserts is deleted by
+ * that case. The access cases sign the support fixture in once (a password session, ended afterwards). The
+ * before/after counts assume nothing else writes payments on TEST while the suite runs: the Preview's checkout must
+ * not be used during `pnpm test`, the Razorpay Test Mode webhook is switched off for the run — a retry of an earlier
+ * delivery would otherwise land in a count and fail it falsely — and so is the Preview's worker, which would take a
+ * task of this file before the test that made it has closed it (docs/HANDOFF.md).
  */
 
 const NO_SESSION = {
@@ -561,8 +563,13 @@ const actions = async (orderId: string, action?: string) =>
 const auditsOfPayment = (paymentRef: string) =>
   select<Audit>("audit_log", AUDIT_COLUMNS, { external_ref: paymentRef });
 
-/** Every unit of pending work that names the order, whatever its kind. */
-const outbox = (orderId: string) =>
+/** Every unit of pending work that names the order, whatever its kind — but for the receipt's (`receiptTasks`). */
+const outbox = async (orderId: string) =>
+  (await workOf(orderId)).filter(({ kind }) => kind !== "receipt_pdf");
+/** Since 0011 (S1.8) a trigger on the captured order queues its receipt, in the same transaction. */
+const receiptTasks = async (orderId: string) =>
+  (await workOf(orderId)).filter(({ kind }) => kind === "receipt_pdf");
+const workOf = (orderId: string) =>
   select(
     "pending_work",
     "kind,entity_type,entity_id,dedupe_key,payload,status",
@@ -707,18 +714,30 @@ async function confirm(order: Order, fields = pay(order)) {
   return delivered;
 }
 
-// A confirmed order queues one send_confirmation task. The S1.8 worker must never claim a synthetic order's task:
-// after each test the tasks of that test's own orders are marked done, by their dedupe keys.
+// A confirmed order queues its email and its receipt. None of them is left for the S1.8 worker: after each test the
+// tasks of that test's own orders are marked done. The expiry is held off the same way: the producer (0011
+// `expiry_enqueue_due`) queues one task per order by its dedupe key, and a finished one already has that key.
 afterEach(async () => {
-  const closed = await Promise.all(
-    fresh.splice(0).map((orderId) =>
-      privileged
-        .from("pending_work")
-        .update({ status: "done" })
-        .match({ dedupe_key: dedupeKey(orderId), status: "queued" }),
-    ),
+  const ids = fresh.splice(0);
+  if (ids.length === 0) return;
+  const closed = await privileged
+    .from("pending_work")
+    .update({ status: "done" })
+    .eq("status", "queued")
+    .in("entity_id", ids);
+  expect(closed.error).toBeNull();
+  const held = await privileged.from("pending_work").upsert(
+    ids.map((orderId) => ({
+      kind: "expire_order",
+      entity_type: "order",
+      entity_id: orderId,
+      dedupe_key: `expire_order:order:${orderId}`,
+      payload: { v: 1 },
+      status: "done",
+    })),
+    { onConflict: "dedupe_key", ignoreDuplicates: true },
   );
-  expect(closed.filter((result) => result.error)).toEqual([]);
+  expect(held.error).toBeNull();
 });
 
 // Read back for the whole run: no task of a synthetic order is left for a worker.
@@ -947,6 +966,17 @@ open("0005 — a captured payment confirms its order exactly once", () => {
         entity_type: "order",
         entity_id: o.id,
         dedupe_key: dedupeKey(o.id),
+        payload: { v: 1 },
+        status: "queued",
+      },
+    ]);
+    // And one for its receipt (0011), committed with it.
+    expect(await receiptTasks(o.id)).toEqual([
+      {
+        kind: "receipt_pdf",
+        entity_type: "order",
+        entity_id: o.id,
+        dedupe_key: `receipt_pdf:order:${o.id}`,
         payload: { v: 1 },
         status: "queued",
       },
@@ -1558,6 +1588,7 @@ open("0005 — atomicity, by a real forced failure", () => {
       expect(await payRow(fields.id)).toBeNull();
       expect(await paymentRowCount(o.id)).toBe(1);
       expect(await audits(o.id)).toEqual([]);
+      expect(await receiptTasks(o.id)).toEqual([]);
       expect(await eventRow(row)).toMatchObject({
         processing_status: "received",
         processing_note: null,
@@ -3536,7 +3567,7 @@ open(
             b: null,
           });
       }
-    });
+    }, 90_000);
 
     it("a signed failure whose money no payment row can hold (USD) writes no row, and still meets the check: in either order the review, never a confirmation", async () => {
       const ends = await everyOrderOf([

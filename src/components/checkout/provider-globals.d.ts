@@ -46,6 +46,8 @@ export type RazorpayCheckoutOptions = {
    * the signature to the server for verification (./razorpay.ts `paymentReportOf`); the order id is never read.
    */
   handler: (response: unknown) => void;
+  /** Seconds after which the window can no longer be used (S1.8: the time left to pay for the order). */
+  timeout?: number;
   modal?: { ondismiss?: () => void };
 };
 
