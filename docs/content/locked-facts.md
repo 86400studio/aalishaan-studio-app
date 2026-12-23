@@ -102,11 +102,11 @@ Use these sentences as written. They are the only approved specification wording
 
 | Fact | Value | Source |
 |---|---|---|
-| Support email | **info@aalishaanstudio.com** | `prototype/scripts/build-pending.cjs` line 35 (Contact page `mailto:`); `prototype/scripts/build-about-hub.cjs` line 14; `prototype/shared/commerce-r9.js` line 29 (receipt); `prototype/shared/receipt-pdf.js` line 16 |
+| Support email | **hello@aalishaanstudio.com** (the owner, 2026-12-23). *Before:* info@aalishaanstudio.com, which the frozen prototype still shows: a page ported from it takes the address from this row | `docs/PROJECT-STATUS.md` D-83. The earlier one: `prototype/scripts/build-pending.cjs` line 35 (Contact page `mailto:`); `prototype/scripts/build-about-hub.cjs` line 14; `prototype/shared/commerce-r9.js` line 29 (receipt); `prototype/shared/receipt-pdf.js` line 16 |
 | Support phone | **+91 9137624394** (display) / `tel:+919137624394` (link) | same four files |
 | Where they appear in the prototype | Contact & Support page, the 7 policy pages (policy contact block from `build-about-hub.cjs`), order receipt page, receipt PDF. **Not** in the shared footer (`prototype/index.html` has no `mailto:`/`tel:`) | verified 2026-09-16 |
 | Brand name | Aalishaan Studio | `prototype/index.html`; `prototype/assets/brand/aalishaan-studio.png` (2172 × 724, D-PRE-07) |
-| Production domain | TBD — decision D-04 (lean `aalishaanstudio.com`, the mail domain above) | `docs/PROJECT-STATUS.md` §8a |
+| Production domain | `aalishaanstudio.com`, bought by the owner (2026-12-23); www or the plain address is open until S3.4. *Before:* TBD — decision D-04 (lean `aalishaanstudio.com`, the mail domain above) | `docs/PROJECT-STATUS.md` §8a |
 | Seller legal identity, address, registrations | **Not a fact** — owner input OI-01 | `docs/PROJECT-STATUS.md` §8b |
 | Social profile URLs | None — deferred by the owner; five footer icons have no destinations and no dummy links are created | D-PRE-12; OI-13 |
 
@@ -217,4 +217,6 @@ These appear in the prototype only as "To be confirmed", "pending" or sample val
 | 2026-09-23 | Reference revision → E10 (E9 + the three additions: order-intake pause and waiting list, online-only payment line with a WhatsApp contact, Payment-stage Refunds & remedies block). §6 waiting-list validation and payment-policy rows; §9a Order intake, Waiting list and Refunds & remedies rows; manifest names updated; §11 draft-copy and retention rows. | D-37, D-38, D-39 |
 | 2026-10-05 | §6 "Order-number format" row (this entry first said §9; corrected 2026-10-13): the app format settled at S1.1 — `AS-` + a gapless number from 1001 issued by `next_order_number()` at order insert, and the confirmation route's token stored only as `orders.confirmation_token_hash` (the D-09 pointer; S1.1, PR #18, merged 2026-10-11). This change-log row was added on 2026-10-12 at the S1.2 step-0 reconciliation — the S1.1 edit carried none. | D-09 |
 | 2026-10-29 | §5 "Home specification strip" row: the sixth item added in Home's order (third, after "Protective glazing") — "Hanging specification — Hanging hardware fitted to the back of the frame." (`prototype/index.html` lines 576–577, inside the range the row cites). The row had listed five of Home's six items; found by the S1.3 VS Code leg's audit and put to the owner, who decided on 2026-10-19 to add it; added on 2026-10-29 at the S1.4 step-0 reconciliation. Home already shows the item verbatim (`src/content/public/home.ts`), so nothing on the site changes. | `docs/PROJECT-STATUS.md` §5 #28 (the owner, 2026-10-19) |
+| 2026-12-23 | §7: the support email is `hello@aalishaanstudio.com` in place of `info@`; the production domain is bought | D-83; D-04 (the owner, during S1.8) |
+
 Next step → new or missing strings go to `docs/content/new-strings.md`; owner inputs are tracked in `docs/PROJECT-STATUS.md` §8b.

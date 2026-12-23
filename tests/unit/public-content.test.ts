@@ -695,10 +695,12 @@ describe("About hub, About the Studio, Contact, Track, 404, 500", () => {
     expectIn(html, `<h2>${CONTACT.quick.heading}</h2>`);
     expectIn(html, `>${CONTACT.quick.action.label}</a>`);
     expectIn(html, `<p>${CONTACT.quick.body}</p>`);
+    // The frozen page keeps the studio's earlier address; the owner changed it on 2026-12-23 (D-83).
     expectIn(
       html,
-      `href="mailto:${CONTACT_DETAILS.email}">${CONTACT_DETAILS.email}</a>`,
+      'href="mailto:info@aalishaanstudio.com">info@aalishaanstudio.com</a>',
     );
+    expect(CONTACT_DETAILS.email).toBe("hello@aalishaanstudio.com");
     expectIn(
       html,
       `href="${CONTACT_DETAILS.phoneHref}">${CONTACT_DETAILS.phoneDisplay}</a>`,

@@ -296,12 +296,13 @@ describe("the confirmation email (NS-07, interim)", () => {
   });
 
   // A message that is tried again must be the same request, byte for byte. When this fails, a string or the layout
-  // that version 1 is made of has changed: keep version 1 as it was and add the new wording as version 2.
+  // that version 1 is made of has changed: keep version 1 as it was and add the new wording as version 2. (Changed
+  // once, before any message existed: the studio's address, D-83, 2026-12-23.)
   it.each<[string, Partial<ReceiptFacts>, string]>([
     [
       "a test order, its charges unknown",
       {},
-      "101dc2bb99f9da0b8242b18fa08ea85899fffef7363a765fd0de598f355c3624",
+      "a8aeb5d68f2f360c384cf0ade09156918cb1a2a28d4653fa2a4e00d350fdba57",
     ],
     [
       "a real order, its charges known",
@@ -311,7 +312,7 @@ describe("the confirmation email (NS-07, interim)", () => {
         tax_paise: BigInt(0),
         total_paise: BigInt(4450000),
       },
-      "8f79f00808119474588a32e7ae590ae82f60c617a5691af7a7cea3c735d4e007",
+      "f5b0e8ad79a35273e6c5535a5c6ec4cda836911e4bd9bb6915f8234fd5e1e767",
     ],
   ])("version 1 never changes: %s", (_label, facts, expected) => {
     const digest = createHash("sha256")

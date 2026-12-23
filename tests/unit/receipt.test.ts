@@ -314,7 +314,7 @@ describe("the PDF", () => {
       "Shipping & tax₹500",
       "Amount paid₹44,500",
       "Thank you for making room for art.",
-      "info@aalishaanstudio.com",
+      "hello@aalishaanstudio.com",
       "+91 9137624394",
     ]);
 
