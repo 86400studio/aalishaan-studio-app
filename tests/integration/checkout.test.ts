@@ -37,12 +37,13 @@ import {
  *
  * Rows this file writes are synthetic (`synthetic = true`, an `@example.test` address, a `9…` test number) and are
  * retained history by design: orders and the rows beneath them are append-only or non-deletable, and every created
- * order consumes its number (the change record's "Fixture lifecycle"). One test changes one variant's price and
- * availability for a moment and restores both — to the SEEDED values, in its `finally` and again in `afterAll`,
- * with a read-back; the suite refuses to start if that variant already differs from the seed (an interrupted
- * earlier run is never adopted as normal). The access cases sign the support fixture in once (a password session,
- * ended afterwards). The before/after counts assume nothing else writes orders on TEST while the suite runs: the
- * Preview's checkout must not be used during `pnpm test`.
+ * order consumes its number (the change record's "Fixture lifecycle"). Each order this file links to a made-up
+ * provider order also gets a finished `expire_order` task, read back, so that the S1.8 worker never asks Razorpay
+ * about it (0011). One test changes one variant's price and availability for a moment and restores both — to the
+ * SEEDED values, in its `finally` and again in `afterAll`, with a read-back; the suite refuses to start if that
+ * variant already differs from the seed (an interrupted earlier run is never adopted as normal). The access cases
+ * sign the support fixture in once (a password session, ended afterwards). The before/after counts assume nothing
+ * else writes orders on TEST while the suite runs: the Preview's checkout must not be used during `pnpm test`.
  */
 
 const NO_SESSION = {
@@ -255,6 +256,41 @@ const numberOf = (state: AttemptState) =>
 let providerSequence = 0;
 const providerOrderId = () =>
   `order_IT${runId}${String((providerSequence += 1)).padStart(4, "0")}`;
+
+// The provider orders this file links were never made at Razorpay. Past its deadline such an order would be queued for
+// its expiry (0011 `expiry_enqueue_due`) and the worker would ask Razorpay about it, so a finished task holds that
+// key. The order itself is not touched.
+afterAll(async () => {
+  const linked = await privileged
+    .from("payment_attempts")
+    .select("order_id")
+    .eq("provider_order_state", "linked")
+    .like("provider_order_id", `order_IT${runId}%`);
+  expect(linked.error).toBeNull();
+  const tasks = (linked.data ?? []).map(({ order_id: orderId }) => ({
+    kind: "expire_order",
+    entity_type: "order",
+    entity_id: orderId as string,
+    dedupe_key: `expire_order:order:${orderId}`,
+    payload: { v: 1 },
+    status: "done",
+  }));
+  if (tasks.length === 0) return;
+  const held = await privileged
+    .from("pending_work")
+    .upsert(tasks, { onConflict: "dedupe_key", ignoreDuplicates: true });
+  expect(held.error).toBeNull();
+  const kept = await privileged
+    .from("pending_work")
+    .select("dedupe_key")
+    .eq("status", "done")
+    .in(
+      "dedupe_key",
+      tasks.map((task) => task.dedupe_key),
+    );
+  expect(kept.error).toBeNull();
+  expect(kept.data).toHaveLength(tasks.length);
+});
 
 const CALLS: Array<[string, Record<string, unknown>]> = [
   ["checkout_attempt_state", { p_attempt_hash: "0".repeat(64) }],
