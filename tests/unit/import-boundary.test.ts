@@ -574,15 +574,19 @@ describe("transitive protection — the marker the bundler enforces", () => {
   );
 
   it("the email's values and the worker's secret are each read in one place", () => {
+    // Every file is read once, not once per name: on a busy disk four passes outlast the 5 s limit.
+    const sources = (
+      readdirSync(path.join(ROOT, "src"), { recursive: true }) as string[]
+    )
+      .filter((file) => /\.tsx?$/.test(file))
+      .map((file) => ({
+        file: toPosix(file),
+        text: readFileSync(path.join(ROOT, "src", file), "utf8"),
+      }));
     const readers = (name: string) =>
-      (readdirSync(path.join(ROOT, "src"), { recursive: true }) as string[])
-        .filter((file) => /\.tsx?$/.test(file))
-        .filter((file) =>
-          readFileSync(path.join(ROOT, "src", file), "utf8").includes(
-            `process.env.${name}`,
-          ),
-        )
-        .map(toPosix);
+      sources
+        .filter(({ text }) => text.includes(`process.env.${name}`))
+        .map(({ file }) => file);
     for (const name of [
       "EMAIL_API_KEY",
       "EMAIL_FROM_ADDRESS",

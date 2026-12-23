@@ -1,5 +1,6 @@
 import { redact } from "../../../scripts/testing/lib/http.mjs";
 import {
+  cronSecretProblem,
   triggerWorker,
   WORKER_PATH,
 } from "../../../scripts/testing/trigger-worker.mjs";
@@ -18,9 +19,10 @@ export async function runCandidateWorker(target: ResolvedTarget) {
   if (target.mode !== "preview")
     throw new Error("the worker is only triggered on the verified Preview");
   const cronSecret = process.env.CRON_SECRET ?? "";
-  if (cronSecret.length < 32)
+  const problem = cronSecretProblem(cronSecret);
+  if (problem !== null)
     throw new Error(
-      "CRON_SECRET (its Preview value) is missing from the trusted local environment — the explicit trigger needs it",
+      `${problem} — the explicit trigger needs its Preview value in the trusted local environment`,
     );
   const bypassSecret = target.bypassSecret ?? undefined;
   try {

@@ -38,6 +38,8 @@ export const WORKER_PATH = "/api/jobs/run";
 /** The route's own limit is 60 s (src/app/api/jobs/run/route.ts). */
 const TIMEOUT_MS = 70_000;
 const MIN_SECRET_LENGTH = 32;
+/** What the worker's route reads as a bearer (src/lib/server/catalogue-revalidation.ts); it answers 404 to the rest. */
+const BEARER_VALUE = /^[A-Za-z0-9\-._~+/]+=*$/;
 /** The counts of a run (src/lib/server/jobs/worker.ts `RunSummary`): the only fields of an answer that are printed. */
 const COUNTS = Object.freeze([
   "claimed",
@@ -98,6 +100,19 @@ export function validateWorkerAlias(raw) {
   return reasons.length > 0
     ? { ok: false, reasons }
     : { ok: true, origin: url.origin };
+}
+
+/**
+ * Why no deployment could ever take this secret, or null when it can be sent. The value is never part of the reason.
+ * @param {string} secret
+ * @returns {string | null}
+ */
+export function cronSecretProblem(secret) {
+  if (secret.length < MIN_SECRET_LENGTH)
+    return "CRON_SECRET is not set, or is too short";
+  return BEARER_VALUE.test(secret)
+    ? null
+    : "CRON_SECRET holds a sign the worker does not take: use letters and digits only";
 }
 
 /**
@@ -175,8 +190,8 @@ async function main() {
   const target = await resolveTarget(mode, env);
   const reasons = target.ok ? [] : target.reasons;
   const cronSecret = env.CRON_SECRET ?? "";
-  if (cronSecret.length < MIN_SECRET_LENGTH)
-    reasons.push("CRON_SECRET is not set, or is too short");
+  const problem = cronSecretProblem(cronSecret);
+  if (problem !== null) reasons.push(problem);
   if (!target.ok || reasons.length > 0) {
     console.error("Refused before the worker was called:");
     for (const reason of reasons) console.error(`  - ${reason}`);

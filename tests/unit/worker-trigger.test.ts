@@ -5,9 +5,18 @@ import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
+vi.mock("server-only", () => ({}));
+vi.mock("next/cache", () => ({
+  revalidateTag: vi.fn(),
+  revalidatePath: vi.fn(),
+}));
+
+import { isAuthorized } from "@/lib/server/catalogue-revalidation";
+
 import { PRODUCTION_HOSTS } from "../../scripts/testing/lib/deployment.mjs";
 import {
   countsOf,
+  cronSecretProblem,
   triggerWorker,
   validateWorkerAlias,
 } from "../../scripts/testing/trigger-worker.mjs";
@@ -107,6 +116,28 @@ describe("the trigger", () => {
       ...PRODUCTION_HOSTS.map((host: string) => `https://${host}`),
     ])
       expect(validateWorkerAlias(bad).ok, String(bad)).toBe(false);
+  });
+
+  it("says so when no deployment could take the secret: it is too short, or holds a sign the route refuses", () => {
+    const long = "k".repeat(32);
+    const usable = [long, `${"aB3-._~+/".repeat(4)}==`];
+    const refused = [
+      ...["", "k".repeat(31)],
+      ...["!", "#", "$", " ", ",", "é", "\n", "=k"].map((s) => long + s),
+      ...['"', "'", " "].map((s) => s + long),
+    ];
+    for (const secret of [...usable, ...refused]) {
+      const problem = cronSecretProblem(secret);
+      expect(problem === null, JSON.stringify(secret)).toBe(
+        usable.includes(secret),
+      );
+      // The route's own rule, so that the two cannot drift apart.
+      expect(isAuthorized(`Bearer ${secret}`, secret)).toBe(problem === null);
+      if (secret.length >= 32 && problem !== null) {
+        expect(problem).toContain("letters and digits only");
+        expect(problem).not.toContain(long);
+      }
+    }
   });
 
   it("by hand it takes the secrets from the operator's own env file; the schedule never looks for one", () => {
