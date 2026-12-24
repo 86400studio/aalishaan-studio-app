@@ -1,16 +1,18 @@
 # The Preview's pending-work worker (S1.8; docs/PROJECT-STATUS.md D-16): every five minutes, GET /api/jobs/run on the
-# stable Preview alias. Production has its own schedule (vercel.json, Vercel Cron) and its own secret, so this one
-# starts nothing there. scripts/testing/trigger-worker.mjs sends the two secrets only to the address of a branch of
-# this Vercel project: never the main branch's, which is Production, and never on to where a redirect points.
+# Preview deployment of one approved commit. Production has its own schedule (vercel.json, Vercel Cron) and its own
+# secret, so this one starts nothing there. scripts/testing/trigger-worker.mjs sends the two secrets only to the address
+# that GitHub's record of the deployments gives for that commit, for 30 days from its build at most, and never on to
+# where a redirect points. A later push to the same branch changes nothing here: it is not approved.
 #
 # GitHub runs a schedule from the default branch only, so this one starts after the merge. It may run late or be
 # skipped, and GitHub switches it off after 60 days without activity in the repository: nothing is lost, the work
 # waits in the database.
 #
-# It does nothing until the owner has set the repository variable PREVIEW_WORKER_ORIGIN (the alias) and the two
+# It does nothing until the owner has set the repository variable PREVIEW_WORKER_SHA (the approved commit) and the two
 # secrets PREVIEW_CRON_SECRET and VERCEL_AUTOMATION_BYPASS_SECRET. No other secret is given to it: no database key,
 # no email key. To stop it, delete the variable or disable the workflow; to stop the work itself, pause the worker
-# (docs/HANDOFF.md). Stop it before any integration test run against TEST: the tests' tasks lie in the same table.
+# (docs/HANDOFF.md). Stop it before any integration test run against TEST, whose tasks lie in the same table, and
+# before any migration there: the approved commit does not know it.
 name: Preview worker
 
 on:
@@ -20,6 +22,7 @@ on:
 
 permissions:
   contents: read
+  deployments: read
 
 concurrency:
   group: preview-worker
@@ -28,7 +31,7 @@ concurrency:
 jobs:
   run:
     name: Run the Preview's worker once
-    if: ${{ github.ref == 'refs/heads/main' && vars.PREVIEW_WORKER_ORIGIN != '' }}
+    if: ${{ github.ref == 'refs/heads/main' && vars.PREVIEW_WORKER_SHA != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -44,8 +47,9 @@ jobs:
 
       # Plain Node, no install: the script and its three helpers import nothing from outside.
       - name: Call the worker
-        run: node scripts/testing/trigger-worker.mjs --alias
+        run: node scripts/testing/trigger-worker.mjs --approved
         env:
-          PREVIEW_WORKER_ORIGIN: ${{ vars.PREVIEW_WORKER_ORIGIN }}
+          PREVIEW_WORKER_SHA: ${{ vars.PREVIEW_WORKER_SHA }}
+          GITHUB_TOKEN: ${{ github.token }}
           CRON_SECRET: ${{ secrets.PREVIEW_CRON_SECRET }}
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}

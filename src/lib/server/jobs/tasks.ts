@@ -18,7 +18,7 @@ import {
   CONFIRMATION_TEMPLATE,
   renderConfirmation,
 } from "../email/confirmation-template";
-import type { EmailConfig } from "../email/config";
+import { isEmailLinkOrigin, type EmailConfig } from "../email/config";
 import type { PaymentsConfig } from "../payments/config";
 import {
   checkProviderPayments,
@@ -39,6 +39,12 @@ import type { WorkResult, WorkStore } from "./store";
 
 export type TaskEnd = WorkResult<WorkSettled>;
 
+/**
+ * The receipt's layout and words. Any change that gives other bytes for the same order — a word, the layout, a font, the
+ * PDF library, Node's major version (its zlib packs the file, its language data writes the date) — raises it: the new
+ * file has its own path then, and is never compared with one made the old way (tests/unit/receipt.test.ts holds two
+ * receipts of this version; it does not see how zlib packs them).
+ */
 export const RECEIPT_TEMPLATE_VERSION = 1;
 /** The private bucket's own limit (0011). */
 export const RECEIPT_MAX_BYTES = 1024 * 1024;
@@ -95,6 +101,10 @@ export async function runConfirmation(
   // (Production sends nothing yet: the gate that made `config` is closed there.)
   if (message.recipient_policy !== "test_inbox")
     return store.settle(task, "dead", "recipient_not_allowed");
+  // The link opens the order for whoever has it: it is made for an address of this project and for no other, whatever an
+  // earlier deployment froze into the message.
+  if (!isEmailLinkOrigin(message.link_origin))
+    return store.settle(task, "dead", "link_not_allowed");
   if (order.token_salt === null || order.token_hash === null)
     return store.settle(task, "dead", "link_missing");
   const token = deriveConfirmationToken(
@@ -148,15 +158,19 @@ export async function runConfirmation(
 
 export type ReceiptDependencies = {
   store: WorkStore;
-  /** The PDF of a receipt: the same facts always give the same bytes. */
+  /** The PDF of a receipt: the same facts give the same bytes on the same Node version. */
   render: (facts: ReceiptFacts) => Promise<Uint8Array>;
-  /** Keeps a file at its private path once; an existing file there is answered, never replaced. */
-  keep: (orderId: string, pdf: Uint8Array) => Promise<StoredReceipt | null>;
+  /** Keeps a file at its private path once; another file there is a `mismatch`, never replaced and never recorded. */
+  keep: (
+    orderId: string,
+    pdf: Uint8Array,
+  ) => Promise<StoredReceipt | "mismatch" | null>;
 };
 
 /**
  * `receipt_pdf` — the order's private receipt file. Stored first, recorded second: a crash between the two leaves a
- * file no row names, and the next worker finds that file at the same path and records it as it is.
+ * file no row names. The next worker makes the receipt again from the same facts, finds the same bytes at the same path
+ * and records them. Other bytes there are not this order's receipt: the task is left for a person.
  */
 export async function runReceipt(
   task: WorkTask,
@@ -177,6 +191,7 @@ export async function runReceipt(
   const stored = await keep(prepared.value.order_id, pdf);
   if (stored === null)
     return store.settle(task, "retry", "storage_unavailable");
+  if (stored === "mismatch") return store.settle(task, "dead", "file_mismatch");
   return store.finishReceipt(task, {
     templateVersion: RECEIPT_TEMPLATE_VERSION,
     sha256: stored.sha256,

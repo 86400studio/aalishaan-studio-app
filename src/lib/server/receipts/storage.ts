@@ -11,8 +11,6 @@ import { createPrivilegedClient } from "../supabase";
  */
 
 export const RECEIPTS_BUCKET = "receipts";
-/** The bucket's own limit (0011). */
-const MAX_BYTES = 1024 * 1024;
 
 /** How long one Storage call may take. An upload that is given up may still arrive: the next try finds the file. */
 export const STORAGE_TIMEOUT_MS = 8000;
@@ -40,13 +38,6 @@ export function receiptPath(orderId: string, templateVersion: number): string {
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
-}
-
-function isPdf(bytes: Uint8Array): boolean {
-  return (
-    bytes.byteLength <= MAX_BYTES &&
-    Buffer.from(bytes.subarray(0, 5)).toString("latin1") === "%PDF-"
-  );
 }
 
 /** The two calls of the Storage client a receipt needs, as that client has them. */
@@ -109,25 +100,27 @@ export function privilegedReceiptFiles(): ReceiptFiles | null {
 
 /**
  * Keeps an order's receipt at its path, once. When the file cannot be created — it is already there, from a run that
- * was cut off before it could record it, or the answer was lost — the file that is there is read back and answered as it is:
- * a stored receipt is never replaced, so what the database records is always what the bucket holds. Null when neither
- * worked.
+ * was cut off before it could record it, or the answer was lost — the file that is there is read back. It is this
+ * order's receipt only when it is, byte for byte, the one just made from the order's own facts (the same facts give the
+ * same bytes on the same Node version: ./pdf.tsx). Any other file — another order's receipt among them — is a
+ * `mismatch`: it is not recorded, not replaced and not removed, and a person looks at it (docs/HANDOFF.md §4). Null when
+ * Storage did not answer.
  */
 export async function keepReceipt(
   orderId: string,
   templateVersion: number,
   pdf: Uint8Array,
   files: ReceiptFiles | null = privilegedReceiptFiles(),
-): Promise<StoredReceipt | null> {
+): Promise<StoredReceipt | "mismatch" | null> {
   if (files === null) return null;
   const path = receiptPath(orderId, templateVersion);
   try {
-    if (await files.create(path, pdf))
-      return { sha256: sha256Hex(pdf), byteSize: pdf.byteLength };
-    const there = await files.read(path);
-    return there !== null && isPdf(there)
-      ? { sha256: sha256Hex(there), byteSize: there.byteLength }
-      : null;
+    if (!(await files.create(path, pdf))) {
+      const there = await files.read(path);
+      if (there === null) return null;
+      if (Buffer.compare(there, pdf) !== 0) return "mismatch";
+    }
+    return { sha256: sha256Hex(pdf), byteSize: pdf.byteLength };
   } catch {
     return null;
   }

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 vi.mock("next/cache", () => ({
@@ -12,16 +12,20 @@ vi.mock("next/cache", () => ({
 }));
 
 import { isAuthorized } from "@/lib/server/catalogue-revalidation";
+import { isEmailLinkOrigin } from "@/lib/server/email/config";
 
-import { PRODUCTION_HOSTS } from "../../scripts/testing/lib/deployment.mjs";
 import {
+  approvedTarget,
   countsOf,
   cronSecretProblem,
+  run,
   triggerWorker,
-  validateWorkerAlias,
 } from "../../scripts/testing/trigger-worker.mjs";
 
-/** What starts the worker — S1.8 (D-16): Vercel Cron on Production, a GitHub schedule on the Preview alias. */
+/**
+ * What starts the worker — S1.8 (D-16): Vercel Cron on Production, a GitHub schedule on the Preview deployment of one
+ * approved commit.
+ */
 
 const read = (file: string) =>
   readFileSync(path.join(process.cwd(), file), "utf8").replace(/\r\n/g, "\n");
@@ -43,13 +47,22 @@ describe("the Preview's schedule", () => {
 
   it("runs every five minutes with the least it needs", () => {
     expect(workflow).toContain('- cron: "*/5 * * * *"');
-    expect(workflow).toMatch(/permissions:\n {2}contents: read\n/);
+    expect(workflow).toMatch(
+      /\npermissions:\n {2}contents: read\n {2}deployments: read\n\n/,
+    );
+    expect(workflow.match(/permissions:/g)).toHaveLength(1);
     expect(workflow).toContain("persist-credentials: false");
     expect(workflow).toContain("cancel-in-progress: false");
-    // Only the default branch's own file, only once the owner has named the alias.
+    // Only the default branch's own file, only once the owner has approved a commit.
     expect(workflow).toContain(
-      "if: ${{ github.ref == 'refs/heads/main' && vars.PREVIEW_WORKER_ORIGIN != '' }}",
+      "if: ${{ github.ref == 'refs/heads/main' && vars.PREVIEW_WORKER_SHA != '' }}",
     );
+    expect(workflow).toContain("trigger-worker.mjs --approved\n");
+    expect(workflow).toContain("GITHUB_TOKEN: ${{ github.token }}");
+    // No address is typed anywhere: it comes from GitHub's record of the approved commit.
+    expect(
+      [...workflow.matchAll(/vars\.([A-Z_]+)/g)].map(([, v]) => v),
+    ).toEqual(["PREVIEW_WORKER_SHA", "PREVIEW_WORKER_SHA"]);
     expect(workflow).not.toContain("pull_request");
   });
 
@@ -83,40 +96,9 @@ describe("the trigger", () => {
     expiries_queued: 0,
     expired_leases: 0,
   };
-  const HOST =
-    "aalishaan-studio-app-git-preview-86400studios-projects.vercel.app";
-  const ORIGIN = `https://${HOST}`;
-
-  it("takes a bare origin that is the address of one of this project's branches", () => {
-    for (const origin of [
-      ORIGIN,
-      // As Vercel shortens a long branch name.
-      "https://aalishaan-studio-app-git-claude-s1-315134-86400studios-projects.vercel.app",
-    ])
-      expect(validateWorkerAlias(`${origin}/`)).toEqual({ ok: true, origin });
-  });
-
-  it("denied: any other address — somebody else's on vercel.app, one deployment's, Production's, the main branch's", () => {
-    for (const bad of [
-      undefined,
-      "",
-      `http://${HOST}`,
-      `${ORIGIN}/api`,
-      `${ORIGIN}?x=1`,
-      `https://user:pass@${HOST}`,
-      `https://${HOST}:8443`,
-      `https://${HOST}.example.com`,
-      `https://www.${HOST}`,
-      "https://somebody-elses-project.vercel.app",
-      "https://aalishaan-studio-preview.vercel.app",
-      "https://aalishaan-studio-app-git-preview-another-team.vercel.app",
-      "https://aalishaan-studio-abc123def-86400studios-projects.vercel.app",
-      "https://aalishaan-studio-app-86400studios-projects.vercel.app",
-      "https://aalishaan-studio-app-git-main-86400studios-projects.vercel.app",
-      ...PRODUCTION_HOSTS.map((host: string) => `https://${host}`),
-    ])
-      expect(validateWorkerAlias(bad).ok, String(bad)).toBe(false);
-  });
+  const at = (hash: string) =>
+    `https://aalishaan-studio-${hash}-86400studios-projects.vercel.app`;
+  const ORIGIN = at("0a1b2c3d4");
 
   it("says so when no deployment could take the secret: it is too short, or holds a sign the route refuses", () => {
     const long = "k".repeat(32);
@@ -158,10 +140,43 @@ describe("the trigger", () => {
         return stderr;
       };
       expect(refusal("--candidate")).not.toContain("CRON_SECRET");
-      expect(refusal("--alias")).toContain("CRON_SECRET is not set");
+      expect(refusal("--approved")).toContain("CRON_SECRET is not set");
     } finally {
       rmSync(folder, { recursive: true, force: true });
     }
+  });
+
+  it("a worker that cannot be reached is a failed run; the error's own words are not printed", () => {
+    // The program itself, as the workflow runs it, with a network that knows the deployment and loses the worker's call.
+    const commit = "a".repeat(40);
+    const built = new Date(Date.now() - 60_000).toISOString();
+    const network = `globalThis.fetch = async (input) => {
+      const { hostname, pathname } = new URL(String(input));
+      if (hostname !== "api.github.com") throw new Error("reset while sending ${"c".repeat(48)}");
+      return Response.json(pathname.endsWith("/statuses")
+        ? [{ state: "success", environment_url: "${ORIGIN}" }]
+        : [{ id: 7, sha: "${commit}", environment: "Preview", created_at: "${built}" }]);
+    };`;
+    const { status, stdout, stderr } = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        `data:text/javascript,${encodeURIComponent(network)}`,
+        path.resolve("scripts/testing/trigger-worker.mjs"),
+        "--approved",
+      ],
+      {
+        env: {
+          NODE_ENV: "test",
+          PREVIEW_WORKER_SHA: commit,
+          CRON_SECRET: "c".repeat(48),
+        },
+        encoding: "utf8",
+      },
+    );
+    expect(stdout).toBe(`application ${commit}\ndeployment 7 of ${built}\n`);
+    expect(stderr).toBe("The worker could not be reached.\n");
+    expect(status).toBe(1);
   });
 
   it("sends the bearer and the bypass to exactly the origin's worker, and follows no redirect", async () => {
@@ -216,5 +231,311 @@ describe("the trigger", () => {
       COUNTS,
     );
     expect(countsOf(JSON.stringify({ ...COUNTS, dead: "x" }))).toBeNull();
+  });
+
+  describe("which deployment it calls", () => {
+    const SHA = "a".repeat(40);
+    const OTHER = "b".repeat(40);
+    const NOW = Date.parse("2026-12-23T12:00:00Z");
+    const DAYS_30 = 30 * 24 * 60 * 60 * 1000;
+    const ENV = {
+      PREVIEW_WORKER_SHA: SHA,
+      GITHUB_SHA: OTHER,
+      GITHUB_TOKEN: "placeholder-github-token",
+      CRON_SECRET: "c".repeat(48),
+      VERCEL_AUTOMATION_BYPASS_SECRET: "p".repeat(32),
+    };
+    type Recorded = {
+      id: number;
+      sha: string;
+      environment: string;
+      created_at?: string;
+      /** The addresses of its successful builds, the newest first, as GitHub lists them. */
+      urls: string[];
+    };
+    const deployment = (over: Partial<Recorded> = {}): Recorded => ({
+      id: 7,
+      sha: SHA,
+      environment: "Preview",
+      created_at: "2026-12-20T12:00:00Z",
+      urls: [ORIGIN],
+      ...over,
+    });
+    /** GitHub's record and every other host behind one `fetch`, with what each was asked. */
+    function network(record: Recorded[], worker = 200, github = 200) {
+      const asked: { url: URL; headers: Headers }[] = [];
+      const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+        const url = new URL(String(input));
+        asked.push({ url, headers: new Headers(init?.headers) });
+        if (url.hostname !== "api.github.com")
+          return Response.json({ status: "ok", ...COUNTS }, { status: worker });
+        if (github !== 200) return new Response("{}", { status: github });
+        const one = /\/deployments\/(\d+)\/statuses$/.exec(url.pathname);
+        if (one !== null)
+          return Response.json([
+            ...record
+              .filter(({ id }) => String(id) === one[1])
+              .flatMap(({ urls }) => urls)
+              .map((environment_url) => ({
+                state: "success",
+                environment_url,
+              })),
+            { state: "pending", environment_url: "https://not-ready.example" },
+          ]);
+        return Response.json(
+          record.filter(
+            ({ sha, environment }) =>
+              sha === url.searchParams.get("sha") &&
+              environment === url.searchParams.get("environment"),
+          ),
+        );
+      });
+      const workers = () =>
+        asked
+          .filter(({ url }) => url.hostname !== "api.github.com")
+          .map(({ url }) => url.href);
+      return { asked, fetchImpl, workers };
+    }
+    const printed: string[] = [];
+    async function approved(
+      net: ReturnType<typeof network>,
+      env: Record<string, string | undefined> = {},
+      now = NOW,
+    ) {
+      const keep = (line: unknown) => void printed.push(String(line));
+      vi.spyOn(console, "log").mockImplementation(keep);
+      vi.spyOn(console, "error").mockImplementation(keep);
+      const code = await run(
+        "--approved",
+        { ...ENV, ...env },
+        { now, fetchImpl: net.fetchImpl },
+      );
+      return { code, said: printed.join("\n") };
+    }
+    afterEach(() => {
+      printed.length = 0;
+      vi.restoreAllMocks();
+    });
+
+    it("the approved commit's own — a branch that has moved on to another commit changes nothing", async () => {
+      const net = network([
+        deployment(),
+        deployment({ id: 9, sha: OTHER, urls: [at("zzzzzzzzz")] }),
+      ]);
+      const { code, said } = await approved(net);
+      expect(code).toBe(0);
+      expect(net.workers()).toEqual([`${ORIGIN}/api/jobs/run`]);
+      // The two commits, each on a line of its own, and nothing secret.
+      expect(printed).toContain(`application ${SHA}`);
+      expect(printed).toContain(`workflow ${OTHER}`);
+      for (const secret of [
+        ENV.GITHUB_TOKEN,
+        ENV.CRON_SECRET,
+        ENV.VERCEL_AUTOMATION_BYPASS_SECRET,
+      ])
+        expect(said).not.toContain(secret);
+    });
+
+    it("GitHub's token goes to GitHub alone, the two secrets to the approved deployment alone", async () => {
+      const net = network([deployment()]);
+      await approved(net);
+      expect(net.asked).toHaveLength(3);
+      for (const { url, headers } of net.asked) {
+        const github = url.origin === "https://api.github.com";
+        expect(github || url.origin === ORIGIN).toBe(true);
+        expect(headers.get("authorization")).toBe(
+          `Bearer ${github ? ENV.GITHUB_TOKEN : ENV.CRON_SECRET}`,
+        );
+        expect(headers.get("x-vercel-protection-bypass")).toBe(
+          github ? null : ENV.VERCEL_AUTOMATION_BYPASS_SECRET,
+        );
+      }
+    });
+
+    it("the newest one, when the commit was deployed again", async () => {
+      const [newer, older] = [at("nnnnnnnnn"), at("ooooooooo")];
+      for (const record of [
+        // As Vercel records it: a second address on the same deployment. And as a deployment of its own.
+        [deployment({ urls: [newer, older] })],
+        [deployment({ urls: [older] }), deployment({ id: 8, urls: [newer] })],
+        [
+          deployment({ id: 8, urls: [newer] }),
+          deployment({ urls: [older] }),
+          deployment({ id: 9, urls: [] }),
+        ],
+      ]) {
+        const net = network(record);
+        expect((await approved(net)).code).toBe(0);
+        expect(net.workers()).toEqual([`${newer}/api/jobs/run`]);
+      }
+    });
+
+    it.each<[string, Recorded[]]>([
+      ["GitHub knows no deployment of it", []],
+      ["it was never built", [deployment({ urls: [] })]],
+      [
+        "it is Production, as a merge commit is",
+        [deployment({ environment: "Production" })],
+      ],
+      ["another commit's", [deployment({ sha: OTHER })]],
+      [
+        "its newest address is none of this project's, though an older one is",
+        [
+          deployment(),
+          deployment({
+            id: 8,
+            urls: ["https://somebody-elses-project.vercel.app"],
+          }),
+        ],
+      ],
+    ])("denied: %s — nothing is called", async (_label, record) => {
+      const net = network(record);
+      const { code, said } = await approved(net);
+      expect(code).toBe(2);
+      expect(net.workers()).toEqual([]);
+      expect(said).toContain("PREVIEW_WORKER_SHA");
+      expect(said).not.toContain("PLAYWRIGHT_");
+    });
+
+    it("denied: an address that is not one deployment of this project — the rule the email's link has too", () => {
+      const own = ORIGIN.slice("https://".length);
+      const judge = (url: string, over = {}) =>
+        approvedTarget(
+          SHA,
+          [
+            {
+              id: 7,
+              sha: SHA,
+              ref: SHA,
+              environment: "Preview",
+              productionEnvironment: false,
+              environmentUrl: url,
+              createdAt: "2026-12-20T12:00:00Z",
+              ...over,
+            },
+          ],
+          NOW,
+        );
+      for (const good of [ORIGIN, at("zyxwv9876")]) {
+        expect(judge(good), good).toMatchObject({ ok: true, origin: good });
+        expect(isEmailLinkOrigin(good), good).toBe(true);
+      }
+      for (const bad of [
+        `http://${own}`,
+        `https://${own}:8443`,
+        `https://${own}.example.com`,
+        `https://www.${own}`,
+        "https://somebody-elses-project.vercel.app",
+        "https://aalishaan-studio-0a1b2c3d4-another-team.vercel.app",
+        "https://aalishaan-studio-app-git-preview-86400studios-projects.vercel.app",
+        "https://aalishaan-studio-app-git-main-86400studios-projects.vercel.app",
+        "https://aalishaan-studio-app-86400studios-projects.vercel.app",
+        "https://aalishaan-studio-app.vercel.app",
+      ]) {
+        expect(judge(bad).ok, bad).toBe(false);
+        expect(isEmailLinkOrigin(bad), bad).toBe(false);
+      }
+      // The right address, but by a record that is another commit's or Production's.
+      expect(judge(ORIGIN, { sha: OTHER }).ok).toBe(false);
+      expect(judge(ORIGIN, { environment: "Production" }).ok).toBe(false);
+      expect(judge(ORIGIN, { productionEnvironment: true }).ok).toBe(false);
+    });
+
+    it("an approval holds for 30 days from the build, then the schedule is idle: a warning and no failed run", async () => {
+      const built = Date.parse("2026-12-20T12:00:00Z");
+      const last = network([deployment()]);
+      expect((await approved(last, {}, built + DAYS_30)).code).toBe(0);
+      expect(last.workers()).toHaveLength(1);
+      printed.length = 0;
+      const over = network([deployment()]);
+      const { code, said } = await approved(over, {}, built + DAYS_30 + 1);
+      expect(code).toBe(0);
+      expect(over.workers()).toEqual([]);
+      expect(said).toMatch(
+        /^::warning::Nothing was sent: .*PREVIEW_WORKER_SHA$/,
+      );
+    });
+
+    it("denied: a build whose date is missing, unreadable or still to come", async () => {
+      for (const created_at of [undefined, "soon", "2026-12-24T12:00:00Z"]) {
+        const net = network([deployment({ created_at })]);
+        expect((await approved(net)).code, String(created_at)).toBe(2);
+        expect(net.workers()).toEqual([]);
+      }
+    });
+
+    it("denied: without a whole commit or a usable secret nobody is asked, not even GitHub", async () => {
+      for (const env of [
+        { PREVIEW_WORKER_SHA: undefined },
+        { PREVIEW_WORKER_SHA: SHA.slice(0, 7) },
+        { PREVIEW_WORKER_SHA: SHA.toUpperCase() },
+        { PREVIEW_WORKER_SHA: ORIGIN },
+        { CRON_SECRET: undefined },
+        { CRON_SECRET: "short" },
+      ]) {
+        const net = network([deployment()]);
+        const { code, said } = await approved(net, env);
+        expect(code, JSON.stringify(env)).toBe(2);
+        expect(net.asked).toEqual([]);
+        expect(said).toContain(Object.keys(env)[0]);
+        printed.length = 0;
+      }
+      // A line end that came along when the commit was pasted is no reason to refuse.
+      const net = network([deployment()]);
+      const pasted = { PREVIEW_WORKER_SHA: `${SHA}\n` };
+      expect((await approved(net, pasted)).code).toBe(0);
+    });
+
+    it("denied: while GitHub's record cannot be read nothing is sent, and the message says whose fault it is", async () => {
+      const offline = network([deployment()]);
+      offline.fetchImpl.mockRejectedValue(new Error("no network"));
+      for (const net of [
+        network([deployment()], 200, 403),
+        network([deployment()], 200, 502),
+        offline,
+      ]) {
+        const { code, said } = await approved(net);
+        expect(code).toBe(2);
+        expect(net.workers()).toEqual([]);
+        expect(said).toContain("GitHub's record");
+        printed.length = 0;
+      }
+    });
+
+    it("an answer that is no run ends in a failure that says why", async () => {
+      for (const [status, why] of [
+        [302, "bypass secret"],
+        [401, "bypass secret"],
+        [404, "CRON_SECRET"],
+        [410, "deleted"],
+        [503, "did not finish"],
+      ] as const) {
+        const net = network([deployment()], status);
+        const { code, said } = await approved(net);
+        expect(code, String(status)).toBe(1);
+        expect(said).toContain(`answered ${status}`);
+        expect(said).toContain(why);
+        printed.length = 0;
+      }
+    });
+
+    it("a candidate is called at the address its tester names, once GitHub's record proves it", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const call = async (origin: string) => {
+        const net = network([deployment()]);
+        const env = {
+          ...ENV,
+          PREVIEW_WORKER_SHA: OTHER,
+          PLAYWRIGHT_CANDIDATE_SHA: SHA,
+          PLAYWRIGHT_BASE_URL: origin,
+        };
+        const { fetchImpl } = net;
+        const code = await run("--candidate", env, { now: NOW, fetchImpl });
+        return [code, net.workers()];
+      };
+      expect(await call(ORIGIN)).toEqual([0, [`${ORIGIN}/api/jobs/run`]]);
+      expect(await call(at("zyxwv9876"))).toEqual([2, []]);
+    });
   });
 });

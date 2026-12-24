@@ -32,8 +32,7 @@ const ENV: EmailEnv = {
   EMAIL_API_KEY: "re_placeholder_placeholder",
   EMAIL_FROM_ADDRESS: "orders@example.com",
   EMAIL_TEST_RECIPIENT: "inbox@example.com",
-  NEXT_PUBLIC_SITE_URL: "https://preview.example",
-  VERCEL_PROJECT_PRODUCTION_URL: "www.production.example",
+  VERCEL_URL: "aalishaan-studio-0a1b2c3d4-86400studios-projects.vercel.app",
 };
 
 describe("the email gate", () => {
@@ -45,7 +44,7 @@ describe("the email gate", () => {
         sender: "Aalishaan Studio <orders@example.com>",
         recipientPolicy: "test_inbox",
         testRecipient: "inbox@example.com",
-        linkOrigin: "https://preview.example",
+        linkOrigin: `https://${ENV.VERCEL_URL}`,
         orderTokenSecret: "S".repeat(43),
       },
     });
@@ -72,10 +71,8 @@ describe("the email gate", () => {
     [{ EMAIL_FROM_ADDRESS: "Studio <orders@example.com>" }, "from_address"],
     [{ EMAIL_TEST_RECIPIENT: undefined }, "test_recipient"],
     [{ EMAIL_TEST_RECIPIENT: "a@example.com,b@example.com" }, "test_recipient"],
-    [{ NEXT_PUBLIC_SITE_URL: undefined }, "site_url"],
-    [{ NEXT_PUBLIC_SITE_URL: "http://preview.example" }, "site_url"],
-    [{ NEXT_PUBLIC_SITE_URL: "https://preview.example/shop" }, "site_url"],
-    [{ NEXT_PUBLIC_SITE_URL: "https://www.production.example" }, "site_url"],
+    [{ VERCEL_URL: undefined }, "link_origin"],
+    [{ VERCEL_URL: "unrelated.example" }, "link_origin"],
   ])("closed with %j: %s", (change, reason) => {
     expect(emailGate({ ...ENV, ...change }, OPEN)).toEqual({
       open: false,
@@ -96,17 +93,38 @@ describe("the email gate", () => {
     expect(isEmailAddress("first.last+tag@mail.example.co.in")).toBe(true);
   });
 
-  it("a trailing slash is the same origin; a name, a port or a query is refused", () => {
-    const origin = (url: string) =>
-      emailLinkOrigin({ NEXT_PUBLIC_SITE_URL: url });
-    expect(origin("https://preview.example/")).toBe("https://preview.example");
-    for (const url of [
-      "https://user@preview.example",
-      "https://preview.example:8443",
-      "https://preview.example?x=1",
-      "javascript:alert(1)",
+  it("its link leads to this one deployment, at the address Vercel gives it", () => {
+    expect(emailLinkOrigin(ENV)).toBe(`https://${ENV.VERCEL_URL}`);
+  });
+
+  it("denied: any other address, however good it looks — and what a person types is not read at all", () => {
+    const own = "aalishaan-studio-0a1b2c3d4-86400studios-projects";
+    for (const host of [
+      "",
+      "unrelated.example",
+      "somebody-else-0a1b2c3d4-86400studios-projects.vercel.app",
+      "aalishaan-studio-0a1b2c3d4-another-team.vercel.app",
+      "aalishaan-studio-0a1b2c3d-86400studios-projects.vercel.app",
+      "aalishaan-studio-0a1b2c3d4e-86400studios-projects.vercel.app",
+      `${own}.vercel.app.example.com`,
+      `${own}.example.com`,
+      `www.${own}.vercel.app`,
+      `${own}-vercel.app`,
+      `user@${own}.vercel.app`,
+      `${own}.vercel.app:8443`,
+      `${own}.vercel.app/x`,
+      `${own}.vercel.app\n`,
+      `${own.toUpperCase()}.vercel.app`,
+      `https://${own}.vercel.app`,
+      // A branch's address moves on; Production's own addresses are a site that reads another database.
+      "aalishaan-studio-app-git-preview-86400studios-projects.vercel.app",
+      "aalishaan-studio-app-86400studios-projects.vercel.app",
+      "aalishaan-studio-app.vercel.app",
+      "aalishaanstudio.com",
     ])
-      expect(origin(url), url).toBeNull();
+      expect(emailLinkOrigin({ VERCEL_URL: host }), host).toBeNull();
+    const typed = { NEXT_PUBLIC_SITE_URL: `https://${own}.vercel.app` };
+    expect(emailLinkOrigin(typed as EmailEnv)).toBeNull();
   });
 });
 

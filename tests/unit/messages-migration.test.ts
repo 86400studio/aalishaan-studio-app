@@ -10,8 +10,10 @@ vi.mock("server-only", () => ({}));
 /**
  * 0011_messages — S1.8 (docs/database-changes/S1.8-0011-messages.md). Hermetic guards of the forward file and its down
  * file, in the style of the 0005–0010 guards: the house style, the grants, and that the down file takes away exactly
- * what the forward file made. What the functions DO is proven on a real database: tests/integration/worker.test.ts,
- * messages.test.ts, receipts.test.ts and order-expiry.test.ts (on TEST, after the owner-approved apply).
+ * what the forward file made — after it has made sure that no email can be sent twice for it. What the functions DO is
+ * proven on a real database: tests/integration/worker.test.ts, messages.test.ts, receipts.test.ts and
+ * order-expiry.test.ts (on TEST, after the owner-approved apply); what the down file does, by the rehearsal in the
+ * change record.
  */
 
 const read = (relative: string) =>
@@ -185,5 +187,81 @@ describe("0011_messages", () => {
     expect(
       names(down, /drop trigger if exists ([a-z_]+) on public\./g),
     ).toEqual(triggers);
+  });
+
+  it("the down file is one transaction: whoever runs it, all of it happens or none", () => {
+    expect(down.trim()).toMatch(/^begin;[^]*\ncommit;$/);
+    expect(down.match(/^\s*(begin|commit|rollback)\s*;/gm)).toHaveLength(2);
+    expect(down).not.toMatch(/\bexception\s+when\b/);
+  });
+
+  it("it takes hold of every table it changes first, and waits for none", () => {
+    const [statement, listed] =
+      /^begin;\s*lock table ([^;]*?) in access exclusive mode nowait;/.exec(
+        down.trim(),
+      ) ?? [];
+    expect(statement).toBeDefined();
+    const locked = listed
+      .split(",")
+      .map((t) => t.trim().replace("public.", ""));
+    const tableOf = (index: string) =>
+      new RegExp(`index ${index}\\s+on public\\.([a-z_]+)`).exec(up)?.[1];
+    const changed = [
+      ...[
+        ...down.matchAll(
+          /(?:alter|drop) table (?:if exists )?public\.([a-z_]+)/g,
+        ),
+      ],
+      ...[
+        ...down.matchAll(
+          /drop trigger if exists [a-z_]+ on public\.([a-z_]+)/g,
+        ),
+      ],
+      ...[...down.matchAll(/(?<!grant )update public\.([a-z_]+)/g)],
+    ].map(([, table]) => table);
+    for (const [, index] of down.matchAll(
+      /drop index if exists public\.([a-z_]+)/g,
+    ))
+      changed.push(tableOf(index) ?? index);
+    // A dropped table's foreign key is a trigger on the table it points to.
+    for (const [, table] of up.matchAll(/references public\.([a-z_]+)/g))
+      changed.push(table);
+    expect(locked.sort()).toEqual([...new Set(changed)].sort());
+  });
+
+  it("it stops while work could be going on, ends what is in doubt, and keeps both logs — before it drops anything", () => {
+    const steps = [
+      "lock table ",
+      "begin\n  if not exists (select 1 from public.work_pauses p where p.scope = 'all' and p.paused) then\n    raise exception",
+      "if exists (select 1 from public.pending_work w where w.lease_expires_at > clock_timestamp()) then\n    raise exception",
+      "where w.lease_id is not null loop",
+      "public.work_settle(v_lost.id, v_lost.lease_id, 'retry', 'lease_expired', null)",
+      "join public.messages m on m.operation_key = w.dedupe_key\n     where m.status = 'unknown' and w.status <> 'done'),",
+      "set status = 'dead', last_error = 'send_in_doubt'",
+      "from doubt d\n     where w.id = d.id)",
+      "insert into public.audit_log (actor_type, action, entity_type, entity_id, previous, next, reason, external_ref)",
+      "'send_in_doubt',\n         d.provider || ':' || d.provider_key\n    from doubt d;\nend;",
+      "create table public.messages_0011 as table public.messages;",
+      "create table public.receipt_documents_0011 as table public.receipt_documents;",
+      "drop ",
+    ].map((text) => down.indexOf(text));
+    expect(steps).not.toContain(-1);
+    expect(steps).toEqual([...steps].sort((a, b) => a - b));
+  });
+
+  it("its two copies are nobody's but the owner's", () => {
+    const made = [...down.matchAll(/create table ([a-z0-9_.]+)/g)].map(
+      ([, table]) => table,
+    );
+    expect(made).toEqual([
+      "public.messages_0011",
+      "public.receipt_documents_0011",
+    ]);
+    for (const table of made)
+      expect(down).toContain(`select public.lock_down_table('${table}');`);
+    expect(down).toContain(
+      `revoke all privileges on table ${made.join(", ")} from service_role;`,
+    );
+    expect(down).not.toMatch(/\bgrant\b/);
   });
 });

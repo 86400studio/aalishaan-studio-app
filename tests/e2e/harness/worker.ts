@@ -9,9 +9,9 @@ import type { ResolvedTarget } from "./target";
 
 /**
  * The explicit trigger of the candidate's own worker — S1.8 (D-16; docs/ENVIRONMENT-PARITY.md §10). The Preview's
- * schedule calls the stable alias from the default branch; a candidate's worker is started here, on the very deployment
- * the run has already proven to be the candidate's (./target.ts, global-setup.ts). The bearer is the PREVIEW value of
- * CRON_SECRET: sent to that exact origin only, never followed through a redirect, never printed.
+ * schedule calls the approved commit's deployment from the default branch; a candidate's worker is started here, on the
+ * very deployment the run has already proven to be the candidate's (./target.ts, global-setup.ts). The bearer is the
+ * PREVIEW value of CRON_SECRET: sent to that exact origin only, never followed through a redirect, never printed.
  */
 export { WORKER_PATH };
 

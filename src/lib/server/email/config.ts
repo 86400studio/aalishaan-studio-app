@@ -19,17 +19,17 @@ import { paymentsGate, type PaymentsGate } from "../payments/config";
  * The gate also stands on the payments' own (../payments/config.ts): the server's identity must be the TEST project
  * and the order-link secret present — the email carries the order's link, derived when it is sent (D-61).
  *
- * The link's origin is `NEXT_PUBLIC_SITE_URL`, an https origin of this environment — never a request's Host header.
- * Outside Production it may not be the production domain: that site reads another database, where the order does not
- * exist.
+ * The link opens the order for whoever has it, so it may lead to this application alone. Its origin is the address
+ * Vercel itself gives this one deployment (`VERCEL_URL`), and only when that is an address of this project — never a
+ * setting somebody types, and never a request's Host header. It lasts as long as the code that sends the email: a
+ * branch's address moves on with the next push. Production's origin comes with its opening.
  */
 
 export type EmailEnv = {
   EMAIL_API_KEY?: string;
   EMAIL_FROM_ADDRESS?: string;
   EMAIL_TEST_RECIPIENT?: string;
-  NEXT_PUBLIC_SITE_URL?: string;
-  VERCEL_PROJECT_PRODUCTION_URL?: string;
+  VERCEL_URL?: string;
 };
 
 export type EmailConfig = {
@@ -47,7 +47,7 @@ export type EmailClosedReason =
   | "api_key"
   | "from_address"
   | "test_recipient"
-  | "site_url";
+  | "link_origin";
 
 export type EmailGate =
   | { open: true; config: EmailConfig }
@@ -61,7 +61,9 @@ const API_KEY_PATTERN = /^re_[A-Za-z0-9_]{16,120}$/;
 /** One bare address: no display name, no list, no whitespace or control character that could add a header. */
 const ADDRESS_PATTERN =
   /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))+$/;
-const ORIGIN_HOST_PATTERN = /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/;
+/** The address Vercel gives one deployment of this project in the owner's team, as scripts/testing/trigger-worker.mjs. */
+const LINK_ORIGIN_PATTERN =
+  /^https:\/\/aalishaan-studio-[a-z0-9]{9}-86400studios-projects\.vercel\.app$/;
 
 export function isEmailAddress(value: unknown): value is string {
   return (
@@ -76,34 +78,19 @@ export function readEmailEnv(): EmailEnv {
     EMAIL_API_KEY: process.env.EMAIL_API_KEY,
     EMAIL_FROM_ADDRESS: process.env.EMAIL_FROM_ADDRESS,
     EMAIL_TEST_RECIPIENT: process.env.EMAIL_TEST_RECIPIENT,
-    NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL,
-    VERCEL_PROJECT_PRODUCTION_URL: process.env.VERCEL_PROJECT_PRODUCTION_URL,
+    VERCEL_URL: process.env.VERCEL_URL,
   };
 }
 
-/** The origin email links use — exactly `https://<host>` — or null. */
+/** Whether an order's private link may lead to this origin: asked of the setting, and again of what a message holds. */
+export function isEmailLinkOrigin(origin: string): boolean {
+  return LINK_ORIGIN_PATTERN.test(origin);
+}
+
+/** The origin this deployment's email links use, or null. Vercel names its host without a scheme. */
 export function emailLinkOrigin(env: EmailEnv): string | null {
-  let url: URL;
-  try {
-    url = new URL(env.NEXT_PUBLIC_SITE_URL ?? "");
-  } catch {
-    return null;
-  }
-  if (
-    url.protocol !== "https:" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    url.port !== "" ||
-    url.pathname !== "/" ||
-    url.search !== "" ||
-    url.hash !== "" ||
-    !ORIGIN_HOST_PATTERN.test(url.hostname)
-  )
-    return null;
-  const production = (env.VERCEL_PROJECT_PRODUCTION_URL ?? "")
-    .trim()
-    .toLowerCase();
-  return url.hostname === production ? null : url.origin;
+  const origin = `https://${env.VERCEL_URL ?? ""}`;
+  return isEmailLinkOrigin(origin) ? origin : null;
 }
 
 export function emailGate(
@@ -122,7 +109,7 @@ export function emailGate(
   if (!isEmailAddress(env.EMAIL_TEST_RECIPIENT))
     return closed("test_recipient");
   const linkOrigin = emailLinkOrigin(env);
-  if (linkOrigin === null) return closed("site_url");
+  if (linkOrigin === null) return closed("link_origin");
   return {
     open: true,
     config: {

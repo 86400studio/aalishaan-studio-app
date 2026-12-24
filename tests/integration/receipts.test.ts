@@ -31,14 +31,15 @@ import {
 /**
  * The private receipt on the real TEST project — S1.8 (0011_messages; docs/database-changes/S1.8-0011-messages.md): the
  * task renders, stores and records one file; the order's link alone gives it; neither the publishable key nor a
- * signed-in staff member can read, list, write or sign it; a file already there is recorded, never replaced.
+ * signed-in staff member can read, list, write or sign it; a file already there is recorded only when it is the order's
+ * own receipt, and never replaced.
  *
  * No worker may run on TEST meanwhile: it would take this file's tasks from under it. Before `pnpm test` the Preview's
  * schedule is off and nobody triggers a worker (docs/HANDOFF.md "The pending-work worker").
  *
  * Retained, synthetic and marked with the run id: the orders with their payments, their tasks, their receipt rows and
- * one small PDF each in the private bucket `receipts` (one of them a placeholder). The kind is paused for one moment,
- * then resumed; the support fixture signs in once and out again.
+ * one small PDF each in the private bucket `receipts`. One file is removed again: the wrong one this file itself put at
+ * an order's path. The kind is paused for one moment, then resumed; the support fixture signs in once and out again.
  */
 
 const NO_SESSION = {
@@ -361,18 +362,22 @@ open("a confirmed order's receipt", () => {
     ]);
   });
 
-  it("cut off between the file and its record: the next worker records the file that is there, and never replaces it", async () => {
+  /** What the worker makes for the order, up to the point where it would store it. */
+  async function rendered(task: WorkTask): Promise<Uint8Array> {
+    const answer = await work.prepareReceipt(task);
+    if (!answer.ok || answer.value.step !== "render")
+      throw new Error("nothing to render");
+    return renderReceiptPdf(answer.value.receipt);
+  }
+
+  it("cut off between the file and its record: the next worker makes the same file, finds it there and records it", async () => {
     const order = await place();
     await deliver(order, "captured");
     const first = await hold("receipt_pdf", order.id);
-    expect(await work.prepareReceipt(first)).toMatchObject({
-      ok: true,
-      value: { step: "render", order_id: order.id },
-    });
-    // Not what the next worker will render: only so does it show whose bytes are kept.
-    const there = new TextEncoder().encode(`%PDF-1.7 earlier ${runId}`);
+    const there = await rendered(first);
     const path = receiptPath(order.id, 1);
     expect(await files.create(path, there)).toBe(true);
+    // A file is created once: nothing the next worker does can put another in its place.
     expect(await files.create(path, there)).toBe(false);
     await work.settle(first, "retry", "lease_expired", 1);
     expect(await make(await hold("receipt_pdf", order.id))).toMatchObject({
@@ -384,6 +389,57 @@ open("a confirmed order's receipt", () => {
     });
     const kept = await (await download(order.token)).arrayBuffer();
     expect(sha(new Uint8Array(kept))).toBe(sha(there));
+  });
+
+  it("denied: another order's receipt at this order's path is never recorded and never downloaded; a person removes it and puts the task back", async () => {
+    const order = await place();
+    const other = await place();
+    await deliver(order, "captured");
+    await deliver(other, "captured");
+    const wrong = await rendered(await hold("receipt_pdf", other.id));
+    const path = receiptPath(order.id, 1);
+    expect(await files.create(path, wrong)).toBe(true);
+    expect(await make(await hold("receipt_pdf", order.id))).toMatchObject({
+      ok: true,
+      value: { outcome: "dead", code: "file_mismatch" },
+    });
+    expect(await taskRow("receipt_pdf", order.id)).toMatchObject({
+      status: "dead",
+      last_error: "file_mismatch",
+    });
+    // No record of it: the order's link shows the receipt on the page and gives no file.
+    const rows = await privileged
+      .from("receipt_documents")
+      .select("id", { count: "exact", head: true })
+      .eq("order_id", order.id);
+    expect([rows.error, rows.count]).toEqual([null, 0]);
+    expect(await read(order.token)).toMatchObject({
+      row: { document: { state: "missing" } },
+    });
+    expect((await download(order.token)).status).toBe(303);
+    // And the file is still there for the person who looks.
+    const left = await files.read(path);
+    expect(left && sha(left)).toBe(sha(wrong));
+
+    // Then as docs/HANDOFF.md §4 tells that person: this one file goes, and the task is put back.
+    const removed = await privileged.storage
+      .from(RECEIPTS_BUCKET)
+      .remove([path]);
+    expect([removed.error, removed.data?.length]).toEqual([null, 1]);
+    const back = await privileged.rpc("work_requeue", {
+      p_work: (await taskRow("receipt_pdf", order.id))?.id,
+      p_reason: "integration test",
+    });
+    expect(back.error).toBeNull();
+    const again = await hold("receipt_pdf", order.id);
+    const own = await rendered(again);
+    expect(await make(again)).toMatchObject({
+      ok: true,
+      value: { outcome: "succeeded" },
+    });
+    const response = await download(order.token);
+    expect(response.status).toBe(200);
+    expect(sha(new Uint8Array(await response.arrayBuffer()))).toBe(sha(own));
   });
 
   it("denied: paused between the claim and the rendering, no file is made and the attempt is given back", async () => {

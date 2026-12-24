@@ -265,7 +265,8 @@ const CONFIG: EmailConfig = {
   sender: "Aalishaan Studio <orders@example.test>",
   recipientPolicy: "test_inbox",
   testRecipient: "inbox@example.test",
-  linkOrigin: "https://preview.example.test",
+  linkOrigin:
+    "https://aalishaan-studio-0a1b2c3d4-86400studios-projects.vercel.app",
   orderTokenSecret: TOKEN_SECRET,
 };
 
@@ -391,7 +392,8 @@ open("the confirmation email's one message", () => {
     const end = await mail(await hold("send_confirmation", order.id), send, {
       ...CONFIG,
       sender: "Somebody Else <other@example.test>",
-      linkOrigin: "https://other.example.test",
+      linkOrigin:
+        "https://aalishaan-studio-zyxwv9876-86400studios-projects.vercel.app",
     });
     expect(end).toMatchObject({ ok: true, value: { outcome: "succeeded" } });
     expect(inbox).toHaveLength(1);
@@ -401,6 +403,25 @@ open("the confirmation email's one message", () => {
       status: "accepted",
       attempts: 2,
       sender: CONFIG.sender,
+      link_origin: CONFIG.linkOrigin,
+    });
+  });
+
+  it("denied: a message whose link would lead anywhere else is never sent; a person looks at it", async () => {
+    const order = await confirmed();
+    const send = vi.fn(provider().send);
+    await mail(await hold("send_confirmation", order.id), send, {
+      ...CONFIG,
+      linkOrigin: "https://unrelated.example.test",
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(await taskRow("send_confirmation", order.id)).toMatchObject({
+      status: "dead",
+      last_error: "link_not_allowed",
+    });
+    expect((await messageRows(order.id))[0]).toMatchObject({
+      status: "queued",
+      attempts: 0,
     });
   });
 

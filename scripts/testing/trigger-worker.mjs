@@ -2,32 +2,32 @@
 // @ts-check
 /**
  * Runs the pending-work worker of a Preview once: `GET /api/jobs/run` with its bearer secret — S1.8 (D-16; docs/
- * ENVIRONMENT-PARITY.md §10, P7). Two targets:
+ * ENVIRONMENT-PARITY.md §10, P7). It calls one deployment at its own address, and only after the GitHub Deployments API
+ * has proven that this address serves exactly the named commit as a Preview (./lib/deployment.mjs). A branch's address
+ * is never called: it moves on with every push. The commit is named in one of two ways:
  *
- *   node scripts/testing/trigger-worker.mjs --candidate   the exact deployment named by PLAYWRIGHT_BASE_URL and
- *                                                         PLAYWRIGHT_CANDIDATE_SHA, proven by the GitHub Deployments
- *                                                         API before any secret is sent (./lib/deployment.mjs);
- *   node scripts/testing/trigger-worker.mjs --alias       the stable address of a branch, named by
- *                                                         PREVIEW_WORKER_ORIGIN — the five-minute schedule
- *                                                         (.github/workflows/preview-worker.yml).
+ *   node scripts/testing/trigger-worker.mjs --candidate   PLAYWRIGHT_CANDIDATE_SHA, at the address PLAYWRIGHT_BASE_URL
+ *   node scripts/testing/trigger-worker.mjs --approved    PREVIEW_WORKER_SHA, the commit approved for the five-minute
+ *                                                         schedule (.github/workflows/preview-worker.yml), at the
+ *                                                         address that GitHub's record gives for it
  *
  * Reads CRON_SECRET (the PREVIEW value) and, for Deployment Protection, VERCEL_AUTOMATION_BYPASS_SECRET from the
  * environment; --candidate also takes them from the operator's own .env.local, as every harness command does. Both are
- * sent as headers to exactly the validated origin; a redirect is refused, never followed, so neither can reach another
- * host. Prints the status and the run's counts — never a secret, a header or a body.
+ * sent as headers to exactly the proven origin; a redirect is refused, never followed, so neither can reach another
+ * host. Prints the commits, the deployment, the status and the run's counts — never a secret, a header or a body.
  *
- * Production is not a target: --alias takes a branch's address, never the main branch's, and --candidate only what
- * GitHub lists as a Preview deployment. Nor would it start: Production's secret is another one, so this one is
- * answered 404.
+ * Production is not a target: only what GitHub lists as a Preview deployment is. Nor would it start: Production's
+ * secret is another one, so this one is answered 404.
  *
- * Exit codes: 0 the worker ran · 1 it did not · 2 configuration missing or refused, nothing was sent.
+ * Exit codes: 0 the worker ran, or the approval has run out (a warning; nothing was sent) · 1 the worker did not run ·
+ * 2 a setting or the proof is missing or refused, nothing was sent.
  */
 import path from "node:path";
 
 import {
   fetchPreviewEvidence,
   matchPreviewTarget,
-  PRODUCTION_HOSTS,
+  SHA,
   validateCandidateSha,
   validatePreviewBaseUrl,
 } from "./lib/deployment.mjs";
@@ -52,54 +52,62 @@ const COUNTS = Object.freeze([
   "expired_leases",
 ]);
 
+/** The address of one deployment, as Vercel gives it to this project in the owner's team. */
+const DEPLOYMENT_ORIGIN =
+  /^https:\/\/aalishaan-studio-[a-z0-9]{9}-86400studios-projects\.vercel\.app$/;
 /**
- * A branch's address, as Vercel gives it to this project in the owner's team (a long branch name is shortened). No
- * other kind will do: one deployment's address does not follow the branch and may be Production's, the one without a
- * branch is Production's, and any other name on vercel.app is, or may one day be, somebody else's.
+ * An approval holds for 30 days from the build. After that Vercel deletes a Preview deployment, unless the project says
+ * otherwise (https://vercel.com/docs/deployment-retention). On the Hobby plan it can go at once, while the team is over
+ * its 10 GB (https://vercel.com/docs/deployment-storage). GitHub's record of it stays, and a name on vercel.app goes to
+ * whoever takes it first: the same address could be somebody else's by then.
  */
-const BRANCH_HOST =
-  /^aalishaan-studio-app-git-[a-z0-9-]+-86400studios-projects\.vercel\.app$/;
+const APPROVAL_MS = 30 * 24 * 60 * 60 * 1000;
+const WHICH_COMMIT =
+  "PREVIEW_WORKER_SHA takes the last tested commit of a pull request, all 40 characters, never the merge commit";
+
+/** @typedef {import("./lib/deployment.mjs").DeploymentEvidence} DeploymentEvidence */
+/** @typedef {{ ok: true, sha: string, origin: string, deployment: DeploymentEvidence }} Proven */
+/** @typedef {{ ok: false, reasons: string[], expired?: true }} Refused */
 
 /**
- * The stable Preview alias: a bare https origin, the address of a branch of this project, and not the main branch's.
- * @param {string | undefined} raw
- * @returns {{ ok: true, origin: string } | { ok: false, reasons: string[] }}
+ * Where the approved commit runs: at its newest successful deployment. That one must be a Preview at an address of this
+ * project, by GitHub's record, and at most 30 days old. If it is not, no older one is tried.
+ * @param {string} sha
+ * @param {DeploymentEvidence[]} evidence
+ * @param {number} now
+ * @returns {Proven | Refused}
  */
-export function validateWorkerAlias(raw) {
-  let url;
-  try {
-    url = new URL(raw ?? "");
-  } catch {
+export function approvedTarget(sha, evidence, now) {
+  const newest = evidence
+    .filter(({ environmentUrl }) => environmentUrl !== null)
+    .sort((a, b) => b.id - a.id)
+    .slice(0, 1);
+  const origin = URL.parse(newest[0]?.environmentUrl ?? "")?.origin ?? "";
+  const matched = matchPreviewTarget({ origin, sha, evidence: newest });
+  if (!matched.ok || !DEPLOYMENT_ORIGIN.test(origin))
     return {
       ok: false,
-      reasons: ["PREVIEW_WORKER_ORIGIN is not set, or is not a URL"],
+      reasons: [
+        `GitHub lists no Preview deployment of ${sha} at an address of this project`,
+        WHICH_COMMIT,
+      ],
     };
-  }
-  const reasons = [];
-  if (url.protocol !== "https:")
-    reasons.push("PREVIEW_WORKER_ORIGIN must use https");
-  if (
-    url.username !== "" ||
-    url.password !== "" ||
-    url.port !== "" ||
-    url.pathname !== "/" ||
-    url.search !== "" ||
-    url.hash !== ""
-  )
-    reasons.push("PREVIEW_WORKER_ORIGIN must be a bare origin");
-  if (PRODUCTION_HOSTS.includes(url.hostname))
-    reasons.push("PREVIEW_WORKER_ORIGIN is the Production domain — refused");
-  else if (!BRANCH_HOST.test(url.hostname))
-    reasons.push(
-      "PREVIEW_WORKER_ORIGIN is not the address of a branch of this project",
-    );
-  else if (url.hostname.includes("-git-main-"))
-    reasons.push(
-      "PREVIEW_WORKER_ORIGIN is the main branch's address, which is Production — refused",
-    );
-  return reasons.length > 0
-    ? { ok: false, reasons }
-    : { ok: true, origin: url.origin };
+  const age = now - Date.parse(matched.deployment.createdAt);
+  if (age > APPROVAL_MS)
+    return {
+      ok: false,
+      expired: true,
+      reasons: [
+        `the deployment of ${sha} is more than 30 days old: put a newer commit into PREVIEW_WORKER_SHA`,
+      ],
+    };
+  // Written this way round because a date that cannot be read gives NaN, which is neither.
+  if (!(age >= 0))
+    return {
+      ok: false,
+      reasons: [`GitHub's record of ${sha} has no usable date`],
+    };
+  return { ok: true, sha, origin, deployment: matched.deployment };
 }
 
 /**
@@ -160,63 +168,128 @@ export async function triggerWorker(options) {
 }
 
 /**
+ * The commit that is meant and, for a candidate, the address it is said to have: from the settings alone.
  * @param {string | undefined} mode
  * @param {Record<string, string | undefined>} env
- * @returns {Promise<{ ok: true, origin: string } | { ok: false, reasons: string[] }>}
+ * @returns {{ ok: true, sha: string, origin: string | null } | Refused}
  */
-async function resolveTarget(mode, env) {
-  if (mode === "--alias") return validateWorkerAlias(env.PREVIEW_WORKER_ORIGIN);
+function requestedTarget(mode, env) {
+  if (mode === "--approved") {
+    const sha = (env.PREVIEW_WORKER_SHA ?? "").trim();
+    return SHA.test(sha)
+      ? { ok: true, sha, origin: null }
+      : {
+          ok: false,
+          reasons: ["PREVIEW_WORKER_SHA is not a commit SHA", WHICH_COMMIT],
+        };
+  }
   if (mode !== "--candidate")
-    return { ok: false, reasons: ["say --candidate or --alias"] };
+    return { ok: false, reasons: ["say --candidate or --approved"] };
   const base = validatePreviewBaseUrl(env.PLAYWRIGHT_BASE_URL);
   if (!base.ok) return base;
   const candidate = validateCandidateSha(env.PLAYWRIGHT_CANDIDATE_SHA);
-  if (!candidate.ok) return candidate;
-  const matched = matchPreviewTarget({
-    origin: base.origin,
-    sha: candidate.sha,
-    evidence: await fetchPreviewEvidence({
-      sha: candidate.sha,
-      token: env.GITHUB_TOKEN,
-    }),
-  });
-  return matched.ok ? { ok: true, origin: base.origin } : matched;
+  return candidate.ok
+    ? { ok: true, sha: candidate.sha, origin: base.origin }
+    : candidate;
 }
 
-async function main() {
-  const env = process.env;
-  const mode = process.argv[2];
-  if (mode === "--candidate") loadLocalEnv();
-  const target = await resolveTarget(mode, env);
-  const reasons = target.ok ? [] : target.reasons;
+/**
+ * The proof, from GitHub's record of the deployments.
+ * @param {{ sha: string, origin: string | null }} requested
+ * @param {{ token?: string, now: number, fetchImpl?: typeof fetch }} options
+ * @returns {Promise<Proven | Refused>}
+ */
+async function proveTarget({ sha, origin }, { token, now, fetchImpl }) {
+  let evidence;
+  try {
+    evidence = await fetchPreviewEvidence({ sha, token, fetchImpl });
+  } catch {
+    // The error's own text is not printed: it may name what was being sent.
+    return {
+      ok: false,
+      reasons: ["GitHub's record of the deployments could not be read"],
+    };
+  }
+  if (origin === null) return approvedTarget(sha, evidence, now);
+  const matched = matchPreviewTarget({ origin, sha, evidence });
+  return matched.ok
+    ? { ok: true, sha, origin, deployment: matched.deployment }
+    : matched;
+}
+
+/** @param {string[]} reasons */
+function refuse(reasons) {
+  console.error("Refused before the worker was called:");
+  for (const reason of reasons) console.error(`  - ${reason}`);
+  return /** @type {const} */ (2);
+}
+
+/**
+ * What an answer means that is not a finished run.
+ * @param {number} status
+ */
+function meaningOf(status) {
+  if (status === 401 || (status >= 300 && status < 400))
+    return "Deployment Protection answered: the bypass secret is missing or wrong.";
+  if (status === 404)
+    return "Not found: CRON_SECRET is not this deployment's, or it has no worker. If Vercel no longer lists the deployment and PREVIEW_WORKER_SHA names it, delete that variable today.";
+  if (status === 410)
+    return "This deployment has been deleted. If PREVIEW_WORKER_SHA names it, delete that variable today: the address will be free for anybody.";
+  return "The worker did not finish its run.";
+}
+
+/**
+ * One call of the program; answers its exit code. Nobody is asked anything while a setting is missing or wrong.
+ * @param {string | undefined} mode
+ * @param {Record<string, string | undefined>} env
+ * @param {{ now?: number, fetchImpl?: typeof fetch }} [options]
+ * @returns {Promise<0 | 1 | 2>}
+ */
+export async function run(mode, env, { now = Date.now(), fetchImpl } = {}) {
+  const requested = requestedTarget(mode, env);
   const cronSecret = env.CRON_SECRET ?? "";
   const problem = cronSecretProblem(cronSecret);
-  if (problem !== null) reasons.push(problem);
-  if (!target.ok || reasons.length > 0) {
-    console.error("Refused before the worker was called:");
-    for (const reason of reasons) console.error(`  - ${reason}`);
-    process.exitCode = 2;
-    return;
+  if (!requested.ok || problem !== null)
+    return refuse([
+      ...(requested.ok ? [] : requested.reasons),
+      ...(problem === null ? [] : [problem]),
+    ]);
+  const target = await proveTarget(requested, {
+    token: env.GITHUB_TOKEN,
+    now,
+    fetchImpl,
+  });
+  if (!target.ok) {
+    if (!target.expired) return refuse(target.reasons);
+    // An approval that has run out is no failure: a red run every five minutes would be an email every five minutes.
+    console.log(`::warning::Nothing was sent: ${target.reasons.join("; ")}`);
+    return 0;
   }
+  // Two commits: the one that is deployed there, and the one this program was taken from (GitHub Actions names it).
+  console.log(`application ${target.sha}`);
+  console.log(
+    `deployment ${target.deployment.id} of ${target.deployment.createdAt}`,
+  );
+  if (env.GITHUB_SHA) console.log(`workflow ${env.GITHUB_SHA}`);
   const result = await triggerWorker({
     origin: target.origin,
     cronSecret,
     bypassSecret: env.VERCEL_AUTOMATION_BYPASS_SECRET,
+    fetchImpl,
   });
   console.log(`${target.origin}${WORKER_PATH} answered ${result.status}`);
   if (result.counts !== null)
     for (const [name, value] of Object.entries(result.counts))
       console.log(`  ${name}: ${value}`);
-  if (!result.ok) {
-    console.error(
-      result.status === 401 || (result.status >= 300 && result.status < 400)
-        ? "Deployment Protection answered: the bypass secret is missing or wrong."
-        : result.status === 404
-          ? "Not found: CRON_SECRET is not this deployment's, or it has no worker."
-          : "The worker did not finish its run.",
-    );
-    process.exitCode = 1;
-  }
+  if (result.ok) return 0;
+  console.error(meaningOf(result.status));
+  return 1;
+}
+
+async function main() {
+  const mode = process.argv[2];
+  if (mode === "--candidate") loadLocalEnv();
+  process.exitCode = await run(mode, process.env);
 }
 
 // Run as a program, not imported. Told by the file's name: Playwright loads this module as CommonJS, where asking for

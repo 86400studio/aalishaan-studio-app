@@ -459,7 +459,8 @@ const CONFIG: EmailConfig = {
   sender: "Aalishaan Studio <orders@example.com>",
   recipientPolicy: "test_inbox",
   testRecipient: "inbox@example.com",
-  linkOrigin: "https://preview.example",
+  linkOrigin:
+    "https://aalishaan-studio-0a1b2c3d4-86400studios-projects.vercel.app",
   orderTokenSecret: SECRET,
 };
 type Render = Extract<PreparedConfirmation, { step: "render" }>;
@@ -587,7 +588,7 @@ describe("send_confirmation — one email, also after a crash", () => {
       "to",
     ]);
     expect(mail.inbox[0]).not.toContain("customer@example.org");
-    expect(body.text).toContain(`https://preview.example/order/${TOKEN}`);
+    expect(body.text).toContain(`${CONFIG.linkOrigin}/order/${TOKEN}`);
   });
 
   it("cut off after the provider took it: the next run sends the same request under the same key — one email", async () => {
@@ -619,12 +620,36 @@ describe("send_confirmation — one email, also after a crash", () => {
     });
   });
 
+  it("a message another deployment began keeps that deployment's link: the request is the same", async () => {
+    const earlier =
+      "https://aalishaan-studio-zyxwv9876-86400studios-projects.vercel.app";
+    const { d } = confirmation(prepared({ link_origin: earlier }));
+    const mail = provider();
+    await runConfirmation(task(), {
+      store: d.store,
+      config: CONFIG,
+      send: mail.send,
+    });
+    expect(mail.inbox[0]).toContain(`${earlier}/order/${TOKEN}`);
+    expect(mail.inbox[0]).not.toContain(CONFIG.linkOrigin);
+  });
+
   it.each<[string, Parameters<typeof prepared>, string, string]>([
     [
       "a message meant for the customer",
       [{ recipient_policy: "customer" }],
       "dead",
       "recipient_not_allowed",
+    ],
+    [
+      // With an order whose link does not fit either: the address is judged before a link is made.
+      "a link to an address that is not this project's",
+      [
+        { link_origin: "https://unrelated.example" },
+        { token_hash: "0".repeat(64) },
+      ],
+      "dead",
+      "link_not_allowed",
     ],
     [
       "an order without a link",
@@ -685,7 +710,7 @@ describe("receipt_pdf — stored first, recorded second", () => {
     return d;
   }
 
-  it("records what the bucket holds", async () => {
+  it("records the file the bucket holds for the order", async () => {
     const d = receipt();
     const keep = vi.fn(async () => ({ sha256: "b".repeat(64), byteSize: 5 }));
     await runReceipt(task(), {
@@ -701,7 +726,9 @@ describe("receipt_pdf — stored first, recorded second", () => {
     });
   });
 
-  it.each<[string, () => Promise<Uint8Array>, null, string, string]>([
+  it.each<
+    [string, () => Promise<Uint8Array>, "mismatch" | null, string, string]
+  >([
     [
       "a render that throws",
       async () => {
@@ -717,6 +744,13 @@ describe("receipt_pdf — stored first, recorded second", () => {
       null,
       "retry",
       "storage_unavailable",
+    ],
+    [
+      "another file at the order's path",
+      async () => PDF,
+      "mismatch",
+      "dead",
+      "file_mismatch",
     ],
     [
       "a file over the bucket's limit",

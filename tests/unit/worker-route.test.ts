@@ -194,8 +194,7 @@ const CONFIGURED = {
   EMAIL_API_KEY: "re_placeholder_placeholder",
   EMAIL_FROM_ADDRESS: "orders@example.com",
   EMAIL_TEST_RECIPIENT: "inbox@example.com",
-  NEXT_PUBLIC_SITE_URL: "https://preview.example",
-  VERCEL_PROJECT_PRODUCTION_URL: "www.production.example",
+  VERCEL_URL: "aalishaan-studio-0a1b2c3d4-86400studios-projects.vercel.app",
 };
 const configure = (over: Partial<Record<keyof typeof CONFIGURED, string>>) => {
   for (const [name, value] of Object.entries({ ...CONFIGURED, ...over }))
@@ -246,6 +245,12 @@ describe("which kinds a deployment carries out", () => {
       { EMAIL_API_KEY: "" },
       ["receipt_pdf", "expire_order"],
       "api_key",
+    ],
+    [
+      "on a deployment whose address is not this project's",
+      { VERCEL_URL: "unrelated.example" },
+      ["receipt_pdf", "expire_order"],
+      "link_origin",
     ],
   ])("%s: %s leaves %j", (_label, over, kinds, reason) => {
     configure(over);

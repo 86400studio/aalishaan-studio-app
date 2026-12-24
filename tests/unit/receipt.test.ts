@@ -28,6 +28,7 @@ import {
   type ReceiptViewRow,
 } from "@/lib/schemas/receipts";
 import { privilegedWorkStore, type WorkStore } from "@/lib/server/jobs/store";
+import { RECEIPT_TEMPLATE_VERSION } from "@/lib/server/jobs/tasks";
 import { renderReceiptPdf } from "@/lib/server/receipts/pdf";
 import {
   downloadReceipt,
@@ -253,6 +254,51 @@ describe("the PDF", () => {
     expect(maps).not.toMatch(/<00660069>|<fb01>/);
   }, 20_000);
 
+  // A file that was stored but not yet recorded is compared, byte for byte, with the one made anew. When this fails,
+  // something this version is made of has changed — a word, the layout, a font, the PDF library: raise
+  // RECEIPT_TEMPLATE_VERSION (src/lib/server/jobs/tasks.ts) and pin the new digest. It is taken over the unpacked
+  // streams: how they are packed is zlib's, which comes with Node.
+  it("version 1 never changes", async () => {
+    // A test order on one sheet, and a paid order by card on three: each has words and lines the other has not.
+    const paid: ReceiptFacts = {
+      ...FACTS,
+      synthetic: false,
+      shipping_paise: BigInt(50050),
+      tax_paise: BigInt(0),
+      total_paise: BigInt(4450050),
+      payment_method: "card",
+      items: [
+        {
+          ...item(1),
+          artwork_title:
+            "An Extraordinarily Uninterruptedly Characteristically Incomprehensibilities Notwithstanding Representation",
+        },
+        ...Array.from({ length: 19 }, (_, n) => item(n + 2)),
+      ],
+    };
+    const digest = createHash("sha256").update(
+      JSON.stringify(RECEIPT_PAYMENT_METHODS),
+    );
+    for (const facts of [FACTS, paid]) {
+      const file = Buffer.from(await renderReceiptPdf(facts)).toString(
+        "latin1",
+      );
+      digest.update(
+        file
+          .slice(0, file.lastIndexOf("\nxref\n"))
+          .replace(/stream\n([\s\S]*?)\nendstream/g, (_stream, data: string) =>
+            inflateSync(Buffer.from(data, "latin1")).toString("latin1"),
+          )
+          .replace(/\/Length \d+/g, ""),
+        "latin1",
+      );
+    }
+    expect([RECEIPT_TEMPLATE_VERSION, digest.digest("hex")]).toEqual([
+      1,
+      "593a1e22d33fae882f7ef4aaa04d54d59c21ee52623fb1bc5abd3de32f643379",
+    ]);
+  }, 20_000);
+
   it("shows the receipt's own lines and amounts on every sheet, a long title wrapped, nothing outside the margins", async () => {
     const title =
       "A Title So Long That No Receipt Could Ever Hold It On One Line Of Its Paper And That Must Go On Below It";
@@ -385,31 +431,53 @@ describe("the private file", () => {
       expect(() => receiptPath(id, 1), id).toThrow(RangeError);
   });
 
-  it("is created once; a file already there is recorded as it is, never replaced", async () => {
+  it("is created once; the next worker makes the same bytes, finds them there and records them", async () => {
     const { held, files } = bucket();
-    expect(await keepReceipt(ORDER_ID, 1, PDF, files)).toEqual({
-      sha256: sha(PDF),
-      byteSize: PDF.byteLength,
-    });
-    const other = new Uint8Array(Buffer.from("%PDF-1.7 another"));
-    expect(await keepReceipt(ORDER_ID, 1, other, files)).toEqual({
-      sha256: sha(PDF),
-      byteSize: PDF.byteLength,
-    });
+    const recorded = { sha256: sha(PDF), byteSize: PDF.byteLength };
+    expect(await keepReceipt(ORDER_ID, 1, PDF, files)).toEqual(recorded);
+    const again = new Uint8Array(PDF);
+    expect(await keepReceipt(ORDER_ID, 1, again, files)).toEqual(recorded);
     expect(held.get(PATH)).toBe(PDF);
   });
 
-  it("denied: something there that is not a PDF is never recorded, and neither is a bucket that failed", async () => {
-    const { files } = bucket({ [PATH]: new Uint8Array([1, 2, 3]) });
-    expect(await keepReceipt(ORDER_ID, 1, PDF, files)).toBeNull();
-    const broken: ReceiptFiles = {
-      create: async () => {
-        throw new Error("down");
-      },
-      read: async () => null,
+  it("denied: any other file at its path is not recorded, and stays as it is", async () => {
+    for (const other of [
+      // Another PDF of the same length, a copy cut short, one with more in it, and no PDF at all.
+      new Uint8Array(Buffer.from("%PDF-1.7 two")),
+      PDF.slice(0, -1),
+      new Uint8Array([...PDF, 10]),
+      new Uint8Array([1, 2, 3]),
+      new Uint8Array(),
+    ]) {
+      const { held, files } = bucket({ [PATH]: other });
+      expect(await keepReceipt(ORDER_ID, 1, PDF, files)).toBe("mismatch");
+      expect(held.get(PATH)).toBe(other);
+    }
+  });
+
+  it("denied: another order's receipt at its path — the order's own is recorded", async () => {
+    const own = await renderReceiptPdf(FACTS);
+    const { files } = bucket({ [PATH]: await renderReceiptPdf(FACTS) });
+    expect(await keepReceipt(ORDER_ID, 1, own, files)).toEqual({
+      sha256: sha(own),
+      byteSize: own.byteLength,
+    });
+    const another = { ...FACTS, order_number: "AS-1002" };
+    const wrong = bucket({ [PATH]: await renderReceiptPdf(another) });
+    expect(await keepReceipt(ORDER_ID, 1, own, wrong.files)).toBe("mismatch");
+  }, 20_000);
+
+  it("a bucket that failed, or that has no file to show, is no answer", async () => {
+    const down = async () => {
+      throw new Error("down");
     };
-    expect(await keepReceipt(ORDER_ID, 1, PDF, broken)).toBeNull();
-    expect(await keepReceipt(ORDER_ID, 1, PDF, null)).toBeNull();
+    for (const files of [
+      { create: down, read: async () => PDF },
+      { create: async () => false, read: down },
+      { create: async () => false, read: async () => null },
+      null,
+    ])
+      expect(await keepReceipt(ORDER_ID, 1, PDF, files)).toBeNull();
   });
 
   it("is read back only as the recorded file, byte for byte", async () => {
