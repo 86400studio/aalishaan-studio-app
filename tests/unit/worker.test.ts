@@ -81,7 +81,9 @@ function doubles(tasks: WorkTask[] = []) {
       ended(outcome, code),
     ),
     unalerted: vi.fn<WorkStore["unalerted"]>(async () => ok([])),
-    markAlerted: vi.fn<WorkStore["markAlerted"]>(async (ids) => ok(ids.length)),
+    markAlerted: vi.fn<WorkStore["markAlerted"]>(async (dead) =>
+      ok(dead.length),
+    ),
     enqueueExpiries: vi.fn<WorkStore["enqueueExpiries"]>(async () => ok(0)),
     prepareConfirmation: vi.fn<WorkStore["prepareConfirmation"]>(never),
     beginSend: vi.fn<WorkStore["beginSend"]>(never),
@@ -291,13 +293,13 @@ describe("dead letters — the owner is told from what the table holds", () => {
       id: ID,
       kind: "send_confirmation",
       code: "provider_refused",
-      died_at: new Date("2026-12-22T09:05:00Z"),
+      died_at: "2026-12-22T09:05:00.654321+00:00",
     },
     {
       id: ORDER,
       kind: "expire_order",
       code: "under_review",
-      died_at: new Date("2026-12-22T09:00:00Z"),
+      died_at: "2026-12-22T09:00:00+00:00",
     },
   ];
   const probe: TaskHandler = async () => ended("succeeded");
@@ -319,7 +321,8 @@ describe("dead letters — the owner is told from what the table holds", () => {
     expect(steps).toEqual(["task", "read"]);
     expect(d.store.unalerted.mock.calls).toEqual([[ALERT_BATCH]]);
     expect(d.alarm.mock.calls).toEqual([[LETTERS]]);
-    expect(d.store.markAlerted.mock.calls).toEqual([[[ID, ORDER]]]);
+    expect(d.store.markAlerted.mock.calls).toEqual([[LETTERS]]);
+    expect(d.report).not.toHaveBeenCalled();
     // This run's own tasks ended well: what it tells of was left by others.
     expect(summary.dead).toBe(0);
   });
@@ -365,6 +368,16 @@ describe("dead letters — the owner is told from what the table holds", () => {
     expect((await run(unmarked, { probe })).ok).toBe(true);
     expect(unmarked.report).toHaveBeenCalledTimes(1);
   });
+
+  it("a mark that reaches fewer than were told is one line in the log: somebody was faster, and the next run looks again", async () => {
+    const d = doubles();
+    d.store.unalerted.mockResolvedValue(ok(LETTERS));
+    d.store.markAlerted.mockResolvedValue(ok(1));
+    expect((await run(d, { probe })).ok).toBe(true);
+    expect(d.report.mock.calls).toEqual([
+      ["[worker] told of 2 dead letters, marked 1"],
+    ]);
+  });
 });
 
 describe("the store — one call each, every refusal a name", () => {
@@ -397,25 +410,36 @@ describe("the store — one call each, every refusal a name", () => {
     expect(await broken.claim("w", ["a"], 120)).toEqual(unavailable);
   });
 
-  it("dead letters are read and marked by their own two calls", async () => {
+  it("dead letters are read and marked by their own two calls; the time of death goes back as it came", async () => {
     const letter = {
       id: ID,
       kind: "expire_order",
       code: "under_review",
       died_at: "2026-12-22T09:00:00.123456+00:00",
     };
+    // Postgres prints no fraction for a whole second.
+    const older = {
+      ...letter,
+      id: ORDER,
+      died_at: "2026-12-22T08:00:00+00:00",
+    };
     const calls: [string, Record<string, unknown>][] = [];
     const store = createWorkStore(async (name, args) => {
       calls.push([name, args]);
-      return { data: name === "work_unalerted" ? [letter] : 1, error: null };
+      return {
+        data: name === "work_unalerted" ? [letter, older] : 2,
+        error: null,
+      };
     });
-    expect(await store.unalerted(7)).toEqual(
-      ok([{ ...letter, died_at: new Date("2026-12-22T09:00:00.123Z") }]),
-    );
-    expect(await store.markAlerted([ID])).toEqual(ok(1));
+    const told = await store.unalerted(7);
+    expect(told).toEqual(ok([letter, older]));
+    expect(await store.markAlerted(told.ok ? told.value : [])).toEqual(ok(2));
     expect(calls).toEqual([
       ["work_unalerted", { p_limit: 7 }],
-      ["work_mark_alerted", { p_ids: [ID] }],
+      [
+        "work_mark_alerted",
+        { p_ids: [ID, ORDER], p_died_at: [letter.died_at, older.died_at] },
+      ],
     ]);
   });
 

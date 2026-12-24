@@ -14,7 +14,8 @@ import { createWorkStore, type WorkStore } from "@/lib/server/jobs/store";
 import { runWorker } from "@/lib/server/jobs/worker";
 
 /**
- * The queue on the real TEST database — S1.8 (0011_messages `work_*`; docs/database-changes/S1.8-0011-messages.md).
+ * The queue on the real TEST database — S1.8 (0011_messages `work_*` and 0012_alerted_death; docs/database-changes/
+ * S1.8-0011-messages.md, S1.8-0012-alerted-death.md).
  * Every task here has a kind of this run's own (`it_<run id>_…`): no deployed worker knows it, and this file claims no
  * other kind and marks no other dead letter as told, so nobody's real work is touched. Only the kinds of this run are
  * paused, never `all`.
@@ -50,6 +51,15 @@ if (probe.error)
 if (probe.data !== false)
   throw new Error(
     "all pending work is paused on TEST — resume it before the suite (docs/database-changes/S1.8-0011-messages.md)",
+  );
+// 0012's function refuses two empty lists itself (ZW001); without 0012 PostgREST finds no such signature.
+const probe12 = await privileged.rpc("work_mark_alerted", {
+  p_ids: [],
+  p_died_at: [],
+});
+if (probe12.error?.code !== "ZW001")
+  throw new Error(
+    `0012_alerted_death is not applied on TEST (work_mark_alerted: ${probe12.error?.code ?? "no refusal"}) — apply it first (docs/database-changes/S1.8-0012-alerted-death.md)`,
   );
 
 async function add(kind: string, maxAttempts = 5): Promise<string> {
@@ -259,7 +269,7 @@ describe("a run over the real queue", () => {
       id: c,
       kind: never,
       code: "still_failing",
-      died_at: expect.any(Date),
+      died_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+[+-]\d\d:\d\d$/),
     };
     expect(alarm.mock.calls).toEqual([[[letter]]]);
     expect(await row(c)).toMatchObject({ status: "dead", alerted_at: null });
@@ -282,9 +292,47 @@ describe("a run over the real queue", () => {
       .match({ action: "work.dead", entity_id: c });
     expect(audit.data).toEqual([{ reason: "still_failing" }]);
   });
+
+  it("a mark that comes late never hides a new death", async () => {
+    const kind = kindOf("again");
+    const id = await add(kind, 1);
+    const store = onlyOf([kind]);
+    const die = async () => {
+      const task = await claim(kind);
+      if (task === null) throw new Error("not claimed");
+      expect(await work.settle(task, "retry", "still_failing")).toMatchObject({
+        ok: true,
+        value: { outcome: "dead" },
+      });
+    };
+    const listed = async () => {
+      const found = await store.unalerted(100);
+      if (!found.ok) throw new Error(found.refusal);
+      return found.value;
+    };
+    await die();
+    // One run has read the list and is telling the owner; meanwhile a person puts the work back.
+    const told = await listed();
+    expect(told.map((letter) => letter.id)).toEqual([id]);
+    const { error } = await privileged.rpc("work_requeue", {
+      p_work: id,
+      p_reason: "integration test",
+    });
+    expect(error).toBeNull();
+    expect(await work.markAlerted(told)).toEqual({ ok: true, value: 0 });
+    // It dies once more before that run marks: the mark is the old death's.
+    await die();
+    expect(await work.markAlerted(told)).toEqual({ ok: true, value: 0 });
+    expect(await row(id)).toMatchObject({ status: "dead", alerted_at: null });
+    const again = await listed();
+    expect(again).toEqual([{ ...told[0], died_at: expect.any(String) }]);
+    expect(again[0].died_at).not.toBe(told[0].died_at);
+    expect(await work.markAlerted(again)).toEqual({ ok: true, value: 1 });
+    expect(await listed()).toEqual([]);
+  });
 });
 
-/** Every function of 0011 that can be called, with arguments that would change nothing even if it ran. */
+/** Every function of 0011 and 0012 that can be called, with arguments that would change nothing even if it ran. */
 const CLAIM = { p_work: randomUUID(), p_lease: randomUUID() };
 const HASH = "0".repeat(64);
 const CALLS: [name: string, args: Record<string, unknown>][] = [
@@ -295,7 +343,10 @@ const CALLS: [name: string, args: Record<string, unknown>][] = [
   ["work_claim", { p_worker: "x", p_kinds: ["probe"], p_lease_seconds: 60 }],
   ["work_requeue", { p_work: CLAIM.p_work, p_reason: "no" }],
   ["work_unalerted", { p_limit: 1 }],
-  ["work_mark_alerted", { p_ids: [CLAIM.p_work] }],
+  [
+    "work_mark_alerted",
+    { p_ids: [CLAIM.p_work], p_died_at: ["2026-01-01T00:00:00+00:00"] },
+  ],
   ["work_held", { ...CLAIM, p_kind: "probe" }],
   ["message_prepare_confirmation", { ...CLAIM, p_terms: {} }],
   ["message_begin_send", { ...CLAIM, p_request_sha256: HASH }],

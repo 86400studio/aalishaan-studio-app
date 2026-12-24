@@ -252,6 +252,8 @@ describe("the trigger", () => {
       created_at?: string;
       /** The addresses of its successful builds, the newest first, as GitHub lists them. */
       urls: string[];
+      /** GitHub's last word on it is "inactive". */
+      gone?: boolean;
     };
     const deployment = (over: Partial<Recorded> = {}): Recorded => ({
       id: 7,
@@ -275,11 +277,13 @@ describe("the trigger", () => {
           return Response.json([
             ...record
               .filter(({ id }) => String(id) === one[1])
-              .flatMap(({ urls }) => urls)
-              .map((environment_url) => ({
-                state: "success",
-                environment_url,
-              })),
+              .flatMap(({ urls, gone }) => [
+                ...(gone ? [{ state: "inactive", environment_url: "" }] : []),
+                ...urls.map((environment_url) => ({
+                  state: "success",
+                  environment_url,
+                })),
+              ]),
             { state: "pending", environment_url: "https://not-ready.example" },
           ]);
         return Response.json(
@@ -373,6 +377,7 @@ describe("the trigger", () => {
     it.each<[string, Recorded[]]>([
       ["GitHub knows no deployment of it", []],
       ["it was never built", [deployment({ urls: [] })]],
+      ["GitHub calls it inactive", [deployment({ gone: true })]],
       [
         "it is Production, as a merge commit is",
         [deployment({ environment: "Production" })],

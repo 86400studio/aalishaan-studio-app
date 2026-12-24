@@ -267,12 +267,12 @@ describe("which kinds a deployment carries out", () => {
   });
 });
 
-const DIED = "2026-12-22T09:00:00.123Z";
+const DIED = "2026-12-22T09:00:00.123456+00:00";
 const letter = (n: number, kind: string, code: string): DeadLetter => ({
   id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
   kind,
   code,
-  died_at: new Date(DIED),
+  died_at: DIED,
 });
 
 describe("telling the owner of a dead letter", () => {
@@ -328,7 +328,9 @@ describe("telling the owner of a dead letter", () => {
 
   it("the same work, put back and dead again, is an issue of its own; the same death told twice is not", async () => {
     const dead = letter(5, "send_confirmation", "attempts_exhausted");
-    for (const died_at of [dead.died_at, dead.died_at, new Date()])
+    // A microsecond later is another death.
+    const later = DIED.replace("456", "457");
+    for (const died_at of [DIED, DIED, later])
       await alertOwner([{ ...dead, died_at }]);
     const [first, repeated, again] = sentry.captureMessage.mock.calls.map(
       ([, context]) => (context as { fingerprint: string[] }).fingerprint,
@@ -418,7 +420,7 @@ describe("telling the owner of a dead letter", () => {
       120,
     );
     expect(sentry.captureMessage).toHaveBeenCalledTimes(1);
-    expect(store.markAlerted).toHaveBeenCalledExactlyOnceWith([dead.id]);
+    expect(store.markAlerted).toHaveBeenCalledExactlyOnceWith([dead]);
     expect(sentry.flush.mock.invocationCallOrder[0]).toBeLessThan(
       store.markAlerted.mock.invocationCallOrder[0],
     );

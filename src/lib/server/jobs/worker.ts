@@ -21,7 +21,8 @@ import type { WorkStore } from "./store";
  * - **Alarm.** A task that has run out of attempts, can never succeed or has found an order under review is a dead
  *   letter: it needs a person, stays in the table, and no later run carries it out. The owner is told of it from what
  *   the table holds, never from what this run saw — so the dead letter of a run that was cut off, or whose answer was
- *   lost, is told by the next one — and it is marked only once the alert has left.
+ *   lost, is told by the next one — and it is marked only once the alert has left. The mark names the death that was
+ *   told: work that was put back and died again meanwhile is news, and the next run tells it.
  */
 
 export const LEASE_SECONDS = 120;
@@ -116,8 +117,12 @@ async function tellOwner(deps: WorkerDependencies): Promise<boolean> {
     return true;
   }
   // If this is lost the next run says it again, in the same Sentry issue (./route.ts).
-  const marked = await deps.store.markAlerted(dead.value.map(({ id }) => id));
+  const marked = await deps.store.markAlerted(dead.value);
   if (!marked.ok) deps.report(`[worker] alert not marked (${marked.refusal})`);
+  else if (marked.value < dead.value.length)
+    deps.report(
+      `[worker] told of ${dead.value.length} dead letters, marked ${marked.value}`,
+    );
   return true;
 }
 

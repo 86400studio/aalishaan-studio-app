@@ -30,9 +30,9 @@ import type { RpcCall } from "../checkout/store";
 import { createPrivilegedClient } from "../supabase";
 
 /**
- * The worker's database adapter — S1.8 (supabase/migrations/0011_messages.sql; docs/database-changes/
- * S1.8-0011-messages.md). One method per function of the migration, each one PostgREST request and therefore one
- * transaction; no `.from(…)`, no separate writes.
+ * The worker's database adapter — S1.8 (supabase/migrations/0011_messages.sql and 0012_alerted_death.sql; docs/
+ * database-changes/S1.8-0011-messages.md). One method per function of the migrations, each one PostgREST request and
+ * therefore one transaction; no `.from(…)`, no separate writes.
  *
  * - Every call about a task carries its lease. The database refuses a caller whose claim is over (`lease_lost`), so
  *   a worker that was cut off and comes back can never settle, send for or overwrite the next one's attempt.
@@ -85,8 +85,10 @@ export type WorkStore = {
   ) => Promise<WorkResult<WorkSettled>>;
   /** The dead rows whose owner has not been told yet, the newest first. */
   unalerted: (limit: number) => Promise<WorkResult<DeadLetter[]>>;
-  /** Records that the owner has been told of these; how many were marked. */
-  markAlerted: (ids: readonly string[]) => Promise<WorkResult<number>>;
+  /** Records that the owner has been told of these deaths; how many were marked. One that died again since is not. */
+  markAlerted: (
+    dead: readonly Pick<DeadLetter, "id" | "died_at">[],
+  ) => Promise<WorkResult<number>>;
   /** Queues the expiry of the orders whose own deadline has passed; how many were queued. */
   enqueueExpiries: (limit: number) => Promise<WorkResult<number>>;
   prepareConfirmation: (
@@ -169,8 +171,15 @@ export function createWorkStore(rpc: RpcCall): WorkStore {
       ),
     unalerted: (limit) =>
       call("work_unalerted", { p_limit: limit }, z.array(deadLetterSchema)),
-    markAlerted: (ids) =>
-      call("work_mark_alerted", { p_ids: ids }, z.number().int().min(0)),
+    markAlerted: (dead) =>
+      call(
+        "work_mark_alerted",
+        {
+          p_ids: dead.map(({ id }) => id),
+          p_died_at: dead.map(({ died_at }) => died_at),
+        },
+        z.number().int().min(0),
+      ),
     enqueueExpiries: (limit) =>
       call(
         "expiry_enqueue_due",

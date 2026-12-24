@@ -70,8 +70,9 @@ const WHICH_COMMIT =
 /** @typedef {{ ok: false, reasons: string[], expired?: true }} Refused */
 
 /**
- * Where the approved commit runs: at its newest successful deployment. That one must be a Preview at an address of this
- * project, by GitHub's record, and at most 30 days old. If it is not, no older one is tried.
+ * Where the approved commit runs: at its newest successful deployment that GitHub does not call `inactive` by now. That
+ * one must be a Preview at an address of this project, by GitHub's record, and at most 30 days old. If it is not, no
+ * older one is tried.
  * @param {string} sha
  * @param {DeploymentEvidence[]} evidence
  * @param {number} now

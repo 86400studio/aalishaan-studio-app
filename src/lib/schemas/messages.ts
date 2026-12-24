@@ -6,9 +6,9 @@ import { orderNumberSchema } from "@/lib/schemas/orders";
 import { snapshotItemSchema } from "./order-confirmation";
 
 /**
- * The shapes the worker's database functions answer with — S1.8 (supabase/migrations/0011_messages.sql;
- * docs/database-changes/S1.8-0011-messages.md). Every answer is parsed with these before it is used
- * (src/lib/server/jobs/store.ts); one that does not parse is "unavailable", never a guess.
+ * The shapes the worker's database functions answer with — S1.8 (supabase/migrations/0011_messages.sql and
+ * 0012_alerted_death.sql; docs/database-changes/S1.8-0011-messages.md). Every answer is parsed with these before it is
+ * used (src/lib/server/jobs/store.ts); one that does not parse is "unavailable", never a guess.
  */
 
 const timestamp = z.string().transform((value, ctx) => {
@@ -51,12 +51,16 @@ export const workSettledSchema = z.object({
 });
 export type WorkSettled = z.infer<typeof workSettledSchema>;
 
-/** Work that needs a person and that nobody has been told of yet: its row, its kind, an enumerated code, its end. */
+/**
+ * Work that needs a person and that nobody has been told of yet: its row, its kind, an enumerated code, its end. The
+ * end stays the database's own text: it goes back with the id to name this one death, and a `Date` would lose its
+ * microseconds.
+ */
 export const deadLetterSchema = z.strictObject({
   id: z.uuid(),
   kind: z.string().min(1).max(61),
   code,
-  died_at: timestamp,
+  died_at: z.iso.datetime({ offset: true }),
 });
 export type DeadLetter = z.infer<typeof deadLetterSchema>;
 

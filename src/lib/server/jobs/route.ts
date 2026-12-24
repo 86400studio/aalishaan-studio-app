@@ -123,11 +123,7 @@ export async function alertOwner(
           level: "error",
           tags: { work_kind: newest.kind, work_code: newest.code },
           extra: { count: letters.length },
-          fingerprint: [
-            "pending-work-dead",
-            newest.id,
-            newest.died_at.toISOString(),
-          ],
+          fingerprint: ["pending-work-dead", newest.id, newest.died_at],
         });
       }),
     );

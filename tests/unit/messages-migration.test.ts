@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { WORK_REFUSALS } from "@/lib/server/jobs/store";
+import { WORK_REFUSALS, createWorkStore } from "@/lib/server/jobs/store";
 
 vi.mock("server-only", () => ({}));
 
@@ -13,7 +13,7 @@ vi.mock("server-only", () => ({}));
  * what the forward file made — after it has made sure that no email can be sent twice for it. What the functions DO is
  * proven on a real database: tests/integration/worker.test.ts, messages.test.ts, receipts.test.ts and
  * order-expiry.test.ts (on TEST, after the owner-approved apply); what the down file does, by the rehearsal in the
- * change record.
+ * change record. 0012_alerted_death, which replaces one function of 0011, is guarded at the end.
  */
 
 const read = (relative: string) =>
@@ -28,7 +28,8 @@ const code = (sql: string) =>
     .join("\n")
     .replace(/comment on [^;']*? is\s+'(?:[^']|'')*';/gi, "")
     .toLowerCase();
-const up = code(read("supabase/migrations/0011_messages.sql"));
+const UP_0011 = read("supabase/migrations/0011_messages.sql");
+const up = code(UP_0011);
 const down = code(read("supabase/rollbacks/0011_messages.down.sql"));
 
 const FUNCTIONS = [
@@ -232,7 +233,8 @@ describe("0011_messages", () => {
   it("it stops while work could be going on, ends what is in doubt, and keeps both logs — before it drops anything", () => {
     const steps = [
       "lock table ",
-      "begin\n  if not exists (select 1 from public.work_pauses p where p.scope = 'all' and p.paused) then\n    raise exception",
+      "begin\n  if to_regprocedure('public.work_mark_alerted(uuid[], timestamptz[])') is not null then\n    raise exception",
+      "end if;\n  if not exists (select 1 from public.work_pauses p where p.scope = 'all' and p.paused) then\n    raise exception",
       "if exists (select 1 from public.pending_work w where w.lease_expires_at > clock_timestamp()) then\n    raise exception",
       "where w.lease_id is not null loop",
       "public.work_settle(v_lost.id, v_lost.lease_id, 'retry', 'lease_expired', null)",
@@ -263,5 +265,70 @@ describe("0011_messages", () => {
       `revoke all privileges on table ${made.join(", ")} from service_role;`,
     );
     expect(down).not.toMatch(/\bgrant\b/);
+  });
+});
+
+describe("0012_alerted_death", () => {
+  const NEW = "public.work_mark_alerted(uuid[], timestamptz[])";
+  const OLD = "public.work_mark_alerted(uuid[])";
+  const forward = code(read("supabase/migrations/0012_alerted_death.sql"));
+  const BACK = read("supabase/rollbacks/0012_alerted_death.down.sql");
+  const back = code(BACK);
+  /** The statements of a file, its functions' bodies left out. */
+  const statements = (sql: string) =>
+    sql
+      .replace(/as \$fn\$[^]*?\$fn\$;/g, ";")
+      .split(";")
+      .map((statement) => statement.trim().replace(/\s+/g, " "))
+      .filter(Boolean);
+
+  it("replaces one function and touches nothing else", () => {
+    expect(statements(forward)).toEqual([
+      `drop function ${OLD}`,
+      "create or replace function public.work_mark_alerted(p_ids uuid[], p_died_at timestamptz[]) returns integer language plpgsql set search_path = ''",
+      `revoke execute on function ${NEW} from public, anon, authenticated`,
+      `grant execute on function ${NEW} to service_role`,
+    ]);
+    expect(forward).not.toMatch(/security definer|\bexception\s+when\b/);
+    expect(forward.match(/errcode = '[^']+'/g)).toEqual(["errcode = 'zw001'"]);
+    // Refused: no list, an empty one, more than 200 entries, or two lists of different length.
+    expect(forward).toContain(
+      "  if coalesce(cardinality(p_ids) not between 1 and 200, true)\n     or cardinality(p_died_at) is distinct from cardinality(p_ids) then\n    raise exception",
+    );
+  });
+
+  it("marks a row only while the death that was told is still its last change", () => {
+    expect(forward.match(/\bupdate\b/g)).toHaveLength(1);
+    expect(forward).toMatch(
+      /from unnest\(p_ids, p_died_at\) as told \(id, died_at\)\s+where w\.id = told\.id and w\.updated_at = told\.died_at and w\.status = 'dead' and w\.alerted_at is null;/,
+    );
+  });
+
+  it("the app names its arguments", async () => {
+    const calls: Record<string, unknown>[] = [];
+    await createWorkStore(async (_name, args) => {
+      calls.push(args);
+      return { data: 0, error: null };
+    }).markAlerted([]);
+    const [, listed] =
+      /function public\.work_mark_alerted\(([^)]*)\)/.exec(
+        forward.slice(forward.indexOf("create or replace")),
+      ) ?? [];
+    expect(calls.map((args) => Object.keys(args))).toEqual([
+      listed.split(", ").map((argument) => argument.split(" ")[0]),
+    ]);
+  });
+
+  it("the down file puts 0011's function back word for word, in one transaction", () => {
+    const start = UP_0011.indexOf(
+      "create or replace function public.work_mark_alerted(",
+    );
+    const last = `grant execute on function ${OLD} to service_role;\n`;
+    const original = UP_0011.slice(start, UP_0011.indexOf(last) + last.length);
+    expect(original).toContain("where id = any (p_ids)");
+    expect(BACK.slice(BACK.indexOf("\nbegin;"))).toBe(
+      `\nbegin;\n\ndrop function ${NEW};\n\n${original}\ncommit;\n`,
+    );
+    expect(statements(back)).toHaveLength(6);
   });
 });

@@ -10,8 +10,8 @@
 -- back to a version without it — the S1.8 worker and receipt call functions this file removes.
 --
 -- **All of it or nothing.** The file opens a transaction of its own, because a down file is run by hand and not by
--- `db push`. It ends at once, with nothing changed, while one of its tables is in use, while not all work is paused, or
--- while a worker still holds a claim.
+-- `db push`. It ends at once, with nothing changed, while one of its tables is in use, while 0012 is still applied (it
+-- goes back first), while not all work is paused, or while a worker still holds a claim.
 --
 -- **It keeps the message log and the receipts' records**, as two copies that only the database's owner can read:
 -- public.messages_0011 (it holds customers' email addresses) and public.receipt_documents_0011. 0011 applied again
@@ -41,6 +41,9 @@ do $before$
 declare
   v_lost record;
 begin
+  if to_regprocedure('public.work_mark_alerted(uuid[], timestamptz[])') is not null then
+    raise exception '0011 down: 0012 is still applied; take it back first (0012_alerted_death.down.sql)';
+  end if;
   if not exists (select 1 from public.work_pauses p where p.scope = 'all' and p.paused) then
     raise exception '0011 down: all work must be paused first (work_set_pause)';
   end if;
