@@ -105,8 +105,8 @@ Addresses must end in `@example.test`; nothing is written without `--apply`; PRO
 ## Recovery
 
 Prefer forward fixes: every planned migration is additive (`0010_payment_return_evidence` among them — one read
-function; its down file drops it and deletes nothing — and `0011_messages`, whose down file **deletes data**: the
-message log, the receipts' metadata and the pauses), except `0006_payment_evidence` (reversible: two
+function; its down file drops it and deletes nothing — and `0011_messages`, whose down file keeps the message log and
+the receipts' metadata as two locked copies; the pauses, the leases and the note of who was told are lost), except `0006_payment_evidence` (reversible: two
 function signatures replaced; its down file deletes `raw_body`), `0007_payment_review` (reversible: two function
 bodies re-created with 0006's signatures; its down file restores 0006's and deletes nothing),
 `0008_payment_discrepancies` (reversible: two function bodies re-created with their predecessors' signatures;
@@ -115,9 +115,11 @@ its down file restores 0007's `payment_process_event` and 0005's `payment_return
 its down file restores 0007's `payment_record_provider_check` and 0008's `payment_process_event` and
 `payment_return_state` and deletes nothing).
 When a schema rollback is unavoidable, the paired `rollbacks/*.down.sql` is run by hand after the checks in the
-change record, on TEST first, newest file first: from S1.8 on `0011_messages.down.sql` — only after the worker is
-stopped, the application is back at a version without it, and `messages` and `receipt_documents` are exported (the
-0011 record → "Rollback plan"); the bucket `receipts` and its files stay — with
+change record, on TEST first, newest file first: from S1.8 on `0011_messages.down.sql` — only after all work is
+paused, the worker is stopped and, on PROD, the application is back at a version without it. The file refuses to run
+while not all work is paused, a claim is live or one of its tables is in use; it cannot see whether a schedule is
+still on or the application is still there. `0011` applied again is complete only once its two copies are put back
+(the 0011 record → "Rollback plan"); the bucket `receipts` and its files stay — with
 `supabase migration repair --status reverted 0011 --project-ref <REF>`; `0010`'s never runs while `0011` is applied.
 Then `0010_payment_return_evidence.down.sql` (it drops `payment_return_verified(text)` and deletes nothing) with
 `supabase migration repair --status reverted 0010 --project-ref <REF>` — `0009`'s never runs while `0010` is applied —,
