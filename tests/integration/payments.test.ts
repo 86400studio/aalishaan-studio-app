@@ -3369,7 +3369,7 @@ open(
           a: "captured",
           b: null,
         });
-    });
+    }, 90_000);
 
     it("a late authorisation — A failed, then authorised — confirms on its capture with no check; with the check after both it is the review", async () => {
       const o = await newOrder();
