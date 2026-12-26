@@ -9,6 +9,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 
@@ -51,6 +52,7 @@ import * as route from "@/app/api/jobs/run/route";
 import type { DeadLetter } from "@/lib/schemas/messages";
 import {
   alertOwner,
+  deploymentProof,
   handleJobsRun,
   openHandlers,
   type JobsRouteDependencies,
@@ -230,6 +232,33 @@ describe("GET /api/jobs/run", () => {
     expect(failed.status).toBe(503);
     expect(await failed.text()).not.toContain("detail");
     expect(JSON.stringify(d.report.mock.calls)).not.toContain("detail");
+  });
+
+  it("the route file gives the proof from what Vercel says of this deployment; Production's gives none", async () => {
+    onTestFinished(() => void vi.unstubAllEnvs());
+    const own = {
+      CRON_SECRET: SECRET,
+      VERCEL_ENV: "preview",
+      VERCEL_URL: "preview.example",
+      VERCEL_GIT_COMMIT_SHA: "a".repeat(40),
+    };
+    for (const [name, value] of Object.entries(own)) vi.stubEnv(name, value);
+    const challenge = "0a".repeat(32);
+    const ask = () =>
+      route.OPTIONS(
+        new Request(URL_, {
+          method: "OPTIONS",
+          headers: { "x-worker-challenge": challenge },
+        }),
+      );
+    const proven = await ask();
+    expect(proven.status).toBe(200);
+    expect(await proven.json()).toEqual({
+      status: "ok",
+      proof: deploymentProof(challenge, own),
+    });
+    vi.stubEnv("VERCEL_ENV", "production");
+    expect((await ask()).status).toBe(405);
   });
 
   it("the route file answers every method itself, on Node, never cached, within 60 s", () => {

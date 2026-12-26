@@ -244,6 +244,10 @@ describe("matchPreviewTarget — the deployment record must agree on SHA, enviro
   });
 });
 
+/** Vercel's GitHub app, as the API names the publisher of a deployment and of a status. */
+const VERCEL = { id: 35613825, login: "vercel[bot]", type: "Bot" };
+const published = { creator: VERCEL, environment: "Preview" };
+
 describe("fetchPreviewEvidence — a read of the GitHub Deployments API only", () => {
   it("queries this repository by SHA and Preview environment, then each deployment's statuses", async () => {
     const { fetchImpl, calls } = recordingFetch((url) =>
@@ -256,11 +260,12 @@ describe("fetchPreviewEvidence — a read of the GitHub Deployments API only", (
               environment: "Preview",
               production_environment: false,
               created_at: "2026-09-25T00:00:00Z",
+              creator: VERCEL,
             },
           ])
         : jsonResponse([
-            { state: "pending", environment_url: "" },
-            { state: "success", environment_url: PREVIEW },
+            { ...published, state: "pending", environment_url: "" },
+            { ...published, state: "success", environment_url: PREVIEW },
           ]),
     );
     const evidence = await fetchPreviewEvidence({ sha: SHA, fetchImpl });
@@ -288,18 +293,68 @@ describe("fetchPreviewEvidence — a read of the GitHub Deployments API only", (
     }
   });
 
+  const urlFrom = async (deployment: object, statuses: unknown) => {
+    const { fetchImpl } = recordingFetch((url) =>
+      jsonResponse(
+        url.includes("/deployments?")
+          ? [{ id: 42, sha: SHA, environment: "Preview", ...deployment }]
+          : statuses,
+      ),
+    );
+    const [found] = await fetchPreviewEvidence({ sha: SHA, fetchImpl });
+    return found.environmentUrl;
+  };
+  const success = {
+    ...published,
+    state: "success",
+    environment_url: PREVIEW,
+  };
+
+  it("denied: a record or a status that Vercel's app did not publish gives no URL, and no older one is asked", async () => {
+    expect(await urlFrom({ creator: VERCEL }, [success])).toBe(PREVIEW);
+    for (const creator of [
+      undefined,
+      null,
+      "vercel[bot]",
+      { id: 41898282, login: "github-actions[bot]", type: "Bot" },
+      { ...VERCEL, id: 1 },
+      { ...VERCEL, login: "vercel" },
+      { ...VERCEL, id: "35613825" },
+    ]) {
+      const who = JSON.stringify(creator);
+      expect(await urlFrom({ creator }, [success]), who).toBeNull();
+      const foreign = { ...success, creator };
+      expect(await urlFrom({ creator: VERCEL }, [foreign]), who).toBeNull();
+      expect(
+        await urlFrom({ creator: VERCEL }, [foreign, success]),
+        who,
+      ).toBeNull();
+    }
+  });
+
+  it("denied: a successful status that names another environment, or no URL", async () => {
+    for (const over of [
+      { environment: "Production" },
+      { environment: "Preview – other-project" },
+      { environment: "" },
+      { environment: undefined },
+      { environment_url: "" },
+      { environment_url: undefined },
+    ])
+      expect(
+        await urlFrom({ creator: VERCEL }, [{ ...success, ...over }, success]),
+        JSON.stringify(over),
+      ).toBeNull();
+    for (const statuses of [[], null, {}, [null, success]])
+      expect(await urlFrom({ creator: VERCEL }, statuses)).toBeNull();
+  });
+
   it("a deployment that GitHub calls inactive has no URL, whatever it was before", async () => {
-    const urlAfter = async (...states: string[]) => {
-      const { fetchImpl } = recordingFetch((url) =>
-        jsonResponse(
-          url.includes("/deployments?")
-            ? [{ id: 42, sha: SHA, environment: "Preview" }]
-            : states.map((state) => ({ state, environment_url: PREVIEW })),
-        ),
+    const urlAfter = (...states: string[]) =>
+      urlFrom(
+        { creator: VERCEL },
+        states.map((state) => ({ ...success, state })),
       );
-      const [found] = await fetchPreviewEvidence({ sha: SHA, fetchImpl });
-      return found.environmentUrl;
-    };
     // The newest first, as GitHub lists them.
     expect(await urlAfter("inactive", "success")).toBeNull();
     expect(await urlAfter("in_progress", "inactive", "success")).toBeNull();

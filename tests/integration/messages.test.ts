@@ -445,7 +445,7 @@ open("the confirmation email's one message", () => {
     });
   });
 
-  it("a message the provider refused for certain is put right: the corrected sender goes out, once, under a new key", async () => {
+  it("a message the provider refused for certain is put right: the corrected sender and the new deployment's own link go out, once, under a new key", async () => {
     const order = await confirmed();
     await mail(
       await hold("send_confirmation", order.id),
@@ -464,16 +464,26 @@ open("the confirmation email's one message", () => {
     await requeue(order.id);
     const { inbox, send } = provider();
     const sender = "Aalishaan Studio <right@example.test>";
+    const linkOrigin =
+      "https://aalishaan-studio-zyxwv9876-86400studios-projects.vercel.app";
     const end = await mail(await hold("send_confirmation", order.id), send, {
       ...CONFIG,
       sender,
+      linkOrigin,
     });
     expect(end).toMatchObject({ ok: true, value: { outcome: "succeeded" } });
     expect(inbox).toHaveLength(1);
     expect(JSON.parse(inbox[0]).from).toBe(sender);
+    expect(inbox[0]).toContain(`${linkOrigin}/order/${order.token}`);
+    expect(inbox[0]).not.toContain(CONFIG.linkOrigin);
     const rows = await messageRows(order.id);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ status: "accepted", sender, attempts: 2 });
+    expect(rows[0]).toMatchObject({
+      status: "accepted",
+      sender,
+      link_origin: linkOrigin,
+      attempts: 2,
+    });
     expect(rows[0].provider_key).not.toBe(refused.provider_key);
   });
 

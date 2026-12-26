@@ -16,6 +16,9 @@ import { isAuthorized } from "@/lib/server/catalogue-revalidation";
 import { isEmailLinkOrigin } from "@/lib/server/email/config";
 import { deploymentProof, type JobsRouteEnv } from "@/lib/server/jobs/route";
 
+import globalSetup, { verifyPreview } from "../e2e/global-setup";
+import { resolveTargetFromEnv } from "../e2e/harness/target";
+import { runCandidateWorker } from "../e2e/harness/worker";
 import {
   approvedTarget,
   askForProof,
@@ -78,6 +81,12 @@ describe("the Preview's schedule", () => {
       "PREVIEW_CRON_SECRET",
       "VERCEL_AUTOMATION_BYPASS_SECRET",
     ]);
+    // Each under the name that the program reads.
+    for (const line of [
+      "CRON_SECRET: ${{ secrets.PREVIEW_CRON_SECRET }}\n",
+      "VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}\n",
+    ])
+      expect(workflow).toContain(`          ${line}`);
     // No value reaches a shell line: they are environment values only.
     expect(workflow).not.toMatch(/run:.*\$\{\{/);
   });
@@ -106,6 +115,8 @@ describe("the trigger", () => {
   const SHA = "a".repeat(40);
   const OTHER = "b".repeat(40);
   const CRON_SECRET = "c".repeat(48);
+  /** Vercel's GitHub app, the publisher that counts. */
+  const VERCEL = { id: 35613825, login: "vercel[bot]" };
   /** What a deployment at the origin answers to the question for its proof: the route's own code, with its own settings. */
   const proofFrom = (
     origin: string,
@@ -180,12 +191,13 @@ describe("the trigger", () => {
     // The program itself, as the workflow runs it, with a network that knows the deployment and loses the question.
     const commit = "a".repeat(40);
     const built = new Date(Date.now() - 60_000).toISOString();
-    const network = `globalThis.fetch = async (input) => {
+    const network = `const by = { creator: ${JSON.stringify(VERCEL)}, environment: "Preview" };
+    globalThis.fetch = async (input) => {
       const { hostname, pathname } = new URL(String(input));
       if (hostname !== "api.github.com") throw new Error("reset while sending ${"c".repeat(48)}");
       return Response.json(pathname.endsWith("/statuses")
-        ? [{ state: "success", environment_url: "${ORIGIN}" }]
-        : [{ id: 7, sha: "${commit}", environment: "Preview", created_at: "${built}" }]);
+        ? [{ ...by, state: "success", environment_url: "${ORIGIN}" }]
+        : [{ ...by, id: 7, sha: "${commit}", created_at: "${built}" }]);
     };`;
     const { status, stdout, stderr } = spawnSync(
       process.execPath,
@@ -221,12 +233,16 @@ describe("the trigger", () => {
         bypassSecret: "b".repeat(32),
         fetchImpl,
       });
+    const limits = vi.spyOn(AbortSignal, "timeout");
     expect(await call()).toEqual({
       ok: true,
       proven: true,
       status: 200,
       counts: COUNTS,
     });
+    // A run may take the route's whole 60 seconds.
+    expect(limits.mock.calls[1][0]).toBeGreaterThan(60_000);
+    limits.mockRestore();
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     const [question, order] = fetchImpl.mock.calls;
     for (const [url, init] of [question, order]) {
@@ -373,6 +389,9 @@ describe("the trigger", () => {
       urls: string[];
       /** GitHub's last word on it is "inactive". */
       gone?: boolean;
+      /** Who published the deployment, and its statuses with what they say themselves. */
+      creator?: object;
+      status?: object;
     };
     const deployment = (over: Partial<Recorded> = {}): Recorded => ({
       id: 7,
@@ -380,6 +399,7 @@ describe("the trigger", () => {
       environment: "Preview",
       created_at: "2026-12-20T12:00:00Z",
       urls: [ORIGIN],
+      creator: VERCEL,
       ...over,
     });
     /** GitHub's record and every other host behind one `fetch`, with what each was asked. */
@@ -407,11 +427,14 @@ describe("the trigger", () => {
           return Response.json([
             ...record
               .filter(({ id }) => String(id) === one[1])
-              .flatMap(({ urls, gone }) => [
+              .flatMap(({ urls, gone, status }) => [
                 ...(gone ? [{ state: "inactive", environment_url: "" }] : []),
                 ...urls.map((environment_url) => ({
+                  creator: VERCEL,
+                  environment: "Preview",
                   state: "success",
                   environment_url,
+                  ...status,
                 })),
               ]),
             { state: "pending", environment_url: "https://not-ready.example" },
@@ -454,6 +477,8 @@ describe("the trigger", () => {
     afterEach(() => {
       printed.length = 0;
       vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
     });
 
     it("the approved commit's own — a branch that has moved on to another commit changes nothing", async () => {
@@ -525,6 +550,23 @@ describe("the trigger", () => {
         [deployment({ environment: "Production" })],
       ],
       ["another commit's", [deployment({ sha: OTHER })]],
+      [
+        "somebody else published the record of it",
+        [deployment({ creator: { id: 1, login: "another-app[bot]" } })],
+      ],
+      [
+        "somebody else published its status, with an address of our form",
+        [
+          deployment({
+            urls: [at("zyxwv9876")],
+            status: { creator: { id: 1, login: "another-app[bot]" } },
+          }),
+        ],
+      ],
+      [
+        "its status says Production",
+        [deployment({ status: { environment: "Production" } })],
+      ],
       [
         "its newest address is none of this project's, though an older one is",
         [
@@ -674,6 +716,109 @@ describe("the trigger", () => {
         expect(said).toContain("No secret was sent");
         printed.length = 0;
       }
+    });
+
+    it("the browser suite starts only on a deployment that has proven itself, and sends it no secret before", async () => {
+      const suite = (net: ReturnType<typeof network>, env = {}, now = NOW) =>
+        verifyPreview(
+          { origin: ORIGIN, sha: SHA },
+          { ...ENV, ...env },
+          { now, fetchImpl: net.fetchImpl },
+        );
+      const right = network([deployment()]);
+      await expect(suite(right)).resolves.toMatchObject({ sha: SHA });
+      expect(right.questions()).toEqual([`${ORIGIN}/api/jobs/run`]);
+
+      const another = { creator: { id: 1, login: "another-app[bot]" } };
+      const record = [deployment()];
+      const month = 31 * 24 * 60 * 60 * 1000;
+      const refused = [
+        [network([]), "no successful Preview deployment"],
+        [network([deployment(another)]), "no successful Preview deployment"],
+        [
+          network([deployment({ urls: [at("zyxwv9876")] })]),
+          "no successful Preview deployment",
+        ],
+        [network(record), "30 days", {}, NOW + month],
+        [network(record), "CRON_SECRET is not set", { CRON_SECRET: "" }],
+        [
+          network(record),
+          "not this deployment's proof",
+          { CRON_SECRET: "d".repeat(48) },
+        ],
+        [network(record, 200, 200, 302), "OPTIONS requests"],
+        [network(record, 200, 200, 410), "no such deployment any more"],
+        [network(record, 200, 200, 503), "No proof came back"],
+      ] as const;
+      for (const [net, why, env, now] of refused)
+        await expect(suite(net, env, now), why).rejects.toThrow(why);
+      // What GitHub's record, the age or the settings refuse is not even asked.
+      expect(refused.map(([net]) => net.questions().length)).toEqual([
+        0, 0, 0, 0, 0, 1, 1, 1, 1,
+      ]);
+      for (const net of [right, ...refused.map(([each]) => each)]) {
+        expect(net.workers()).toEqual([]);
+        for (const { url, headers } of net.asked) {
+          if (url.origin === ORIGIN)
+            expect(headers.has("authorization")).toBe(false);
+          expect(headers.has("x-vercel-protection-bypass")).toBe(false);
+        }
+      }
+    });
+
+    it("Playwright's own start makes that check, and after a refusal no test of the run can start", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const start = async (over = {}) => {
+        // The start goes by the real clock.
+        const net = network([
+          deployment({ created_at: new Date().toISOString() }),
+        ]);
+        vi.stubGlobal("fetch", net.fetchImpl);
+        for (const [name, value] of Object.entries({
+          ...ENV,
+          PLAYWRIGHT_TARGET_MODE: "preview",
+          PLAYWRIGHT_BASE_URL: ORIGIN,
+          PLAYWRIGHT_CANDIDATE_SHA: SHA,
+          ...over,
+        }))
+          vi.stubEnv(name, value);
+        const refusal = await globalSetup().then(
+          () => null,
+          (error: Error) => error.message,
+        );
+        expect(net.questions()).toEqual([`${ORIGIN}/api/jobs/run`]);
+        expect(net.workers()).toEqual([]);
+        for (const { headers } of net.asked)
+          expect(headers.has("x-vercel-protection-bypass")).toBe(false);
+        return refusal;
+      };
+      expect(await start()).toBeNull();
+      expect(resolveTargetFromEnv(process.env).bypassSecret).toBe(
+        ENV.VERCEL_AUTOMATION_BYPASS_SECRET,
+      );
+      expect(await start({ CRON_SECRET: "d".repeat(48) })).toContain(
+        "not this deployment's proof",
+      );
+      // Every worker of Playwright resolves the target again, also in its watch mode, which goes on after a refusal.
+      expect(() => resolveTargetFromEnv(process.env)).toThrow(
+        "VERCEL_AUTOMATION_BYPASS_SECRET is not set",
+      );
+    });
+
+    it("denied: a browser test cannot start the worker of a deployment that gives no proof", async () => {
+      const net = network([], 200, 200, 302);
+      vi.stubGlobal("fetch", net.fetchImpl);
+      vi.stubEnv("CRON_SECRET", CRON_SECRET);
+      await expect(
+        runCandidateWorker({
+          mode: "preview",
+          origin: ORIGIN,
+          candidateSha: SHA,
+          bypassSecret: ENV.VERCEL_AUTOMATION_BYPASS_SECRET,
+        }),
+      ).rejects.toThrow("OPTIONS requests");
+      expect(net.asked).toHaveLength(1);
+      expect([...net.asked[0].headers.keys()]).toEqual(["x-worker-challenge"]);
     });
 
     it("an answer that is no run ends in a failure that says why", async () => {
