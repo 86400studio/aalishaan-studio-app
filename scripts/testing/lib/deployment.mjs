@@ -143,7 +143,8 @@ function isRecord(value) {
 
 /**
  * Reads this repository's GitHub deployments for one commit and, for each, the first successful status
- * with its deployment URL. `token` is the optional read-only GITHUB_TOKEN (rate limit only).
+ * with its deployment URL. One that GitHub calls `inactive` — deleted or replaced — has no URL, whatever
+ * it was before. `token` is the optional read-only GITHUB_TOKEN (rate limit only).
  * @param {{ sha: string, fetchImpl?: typeof fetch, token?: string, timeoutMs?: number }} options
  * @returns {Promise<DeploymentEvidence[]>}
  */
@@ -198,6 +199,7 @@ export async function fetchPreviewEvidence(options) {
     let environmentUrl = null;
     if (Array.isArray(statuses)) {
       for (const status of statuses) {
+        if (isRecord(status) && status.state === "inactive") break;
         if (
           isRecord(status) &&
           status.state === "success" &&

@@ -288,6 +288,26 @@ describe("fetchPreviewEvidence — a read of the GitHub Deployments API only", (
     }
   });
 
+  it("a deployment that GitHub calls inactive has no URL, whatever it was before", async () => {
+    const urlAfter = async (...states: string[]) => {
+      const { fetchImpl } = recordingFetch((url) =>
+        jsonResponse(
+          url.includes("/deployments?")
+            ? [{ id: 42, sha: SHA, environment: "Preview" }]
+            : states.map((state) => ({ state, environment_url: PREVIEW })),
+        ),
+      );
+      const [found] = await fetchPreviewEvidence({ sha: SHA, fetchImpl });
+      return found.environmentUrl;
+    };
+    // The newest first, as GitHub lists them.
+    expect(await urlAfter("inactive", "success")).toBeNull();
+    expect(await urlAfter("in_progress", "inactive", "success")).toBeNull();
+    expect(await urlAfter("in_progress", "success")).toBe(PREVIEW);
+    // Deployed again since.
+    expect(await urlAfter("success", "inactive", "success")).toBe(PREVIEW);
+  });
+
   it("sends a token only as a bearer header when given, and fails on a non-200", async () => {
     const { fetchImpl, calls } = recordingFetch(() =>
       jsonResponse({ message: "forbidden" }, 403),

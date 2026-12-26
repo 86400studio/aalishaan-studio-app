@@ -643,36 +643,45 @@ function OpenCheckout({
     /** The order of this window still holds the page, and nothing has been reported for it. */
     const stillOffered = () =>
       sameOrder(attemptKeys.held(), target) && !attemptKeys.held()?.reported;
-    const opened = openPaymentWindow(target.launch, target.prefill, {
-      // Razorpay's report to the browser is not proof: the page only says "not confirmed yet" and hands what it
-      // was given to the server for verification.
-      onReported: (report) => {
-        const current = attemptKeys.held();
-        if (current !== null && !sameOrder(current, target)) return;
-        // A report after this order's hold ended (its deadline passed while the window was open): the page shows
-        // this order again, reported — never the bag as it is now beside this order's line — and offers no payment.
-        if (current === null)
-          attemptKeys.hold(
-            target.launch,
-            target.prefill,
-            Date.now(),
-            target.order,
-            target.attemptKey,
-          );
-        attemptKeys.markReported();
-        setHold(attemptKeys.held());
-        announce({ id: "unverified", orderNumber });
-        if (report !== null) verifyReport(target, report);
+    const opened = openPaymentWindow(
+      target.launch,
+      target.prefill,
+      {
+        // Razorpay's report to the browser is not proof: the page only says "not confirmed yet" and hands what it
+        // was given to the server for verification.
+        onReported: (report) => {
+          const current = attemptKeys.held();
+          if (current !== null && !sameOrder(current, target)) return;
+          // A report after this order's hold ended (its deadline passed while the window was open): the page shows
+          // this order again, reported — never the bag as it is now beside this order's line — and offers no payment.
+          if (current === null)
+            attemptKeys.hold(
+              target.launch,
+              target.prefill,
+              Date.now(),
+              target.order,
+              target.attemptKey,
+            );
+          attemptKeys.markReported();
+          setHold(attemptKeys.held());
+          announce({ id: "unverified", orderNumber });
+          if (report !== null) verifyReport(target, report);
+        },
+        // An answer that has closed the page to paying stands: at the deadline the page asks the server, and "please do
+        // not pay again" must not give way to "you can continue to payment" when the window — which since S1.8 closes
+        // itself at that moment — goes after it. Only the focus comes back to the line.
+        onFailed: () => {
+          if (!stillOffered()) return;
+          if (!blockedNow.current) setNotice({ id: "paymentFailed" });
+        },
+        onDismissed: () => {
+          if (!stillOffered()) return;
+          if (blockedNow.current) setFocusRequest((count) => count + 1);
+          else announce({ id: "dismissed", orderNumber });
+        },
       },
-      onFailed: () => {
-        if (!stillOffered()) return;
-        setNotice({ id: "paymentFailed" });
-      },
-      onDismissed: () => {
-        if (!stillOffered()) return;
-        announce({ id: "dismissed", orderNumber });
-      },
-    });
+      millisecondsToDeadline(target, Date.now()),
+    );
     if (opened) {
       // From now on the window may have taken a payment — as any window for this order may have, before a reload or
       // while the page was left: the next press asks the server first (`onSubmit` → `reopen`).

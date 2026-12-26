@@ -40,6 +40,7 @@ import {
   CHECKOUT_NOTICES,
   CHECKOUT_TEST_MODE,
 } from "@/content/public/checkout";
+import { JOURNEY } from "@/content/public/home";
 import * as ORDER_COPY from "@/content/public/order";
 import {
   bagEqualsPurchase,
@@ -60,6 +61,7 @@ import {
   type PaymentHold,
 } from "@/lib/schemas/order-confirmation";
 import { ORDER_PATH_PATTERN } from "@/lib/schemas/payments";
+import { receiptOf, type ReceiptFacts } from "@/lib/schemas/receipts";
 import type { ThrottleOutcome } from "@/lib/server/login-throttle";
 import {
   isConfirmationToken,
@@ -597,6 +599,8 @@ describe("orderRouteAnswer — the proxy's question", () => {
     "/order/",
     "/order/a/b",
     `/order/${TOKEN}/extra`,
+    `/order/${TOKEN}/receipt/extra`,
+    "/order/short/receipt",
     `/orders/${TOKEN}`,
     "/order/short",
     `/order/${TOKEN}a`,
@@ -625,6 +629,16 @@ describe("orderRouteAnswer — the proxy's question", () => {
     const { calls, deps } = doubles([found(row())]);
     expect(await orderRouteAnswer(`${ORDER_PATH}/`, deps)).toBe("render");
     expect(calls).toEqual([["read", TOKEN_HASH]]);
+    // S1.8: the receipt's address stands on the same question — an unknown link's is the same designed 404.
+    const known = doubles([found(row())]);
+    expect(await orderRouteAnswer(`${ORDER_PATH}/receipt`, known.deps)).toBe(
+      "render",
+    );
+    expect(known.calls).toEqual([["read", TOKEN_HASH]]);
+    const unknown = doubles([found(null)]);
+    expect(await orderRouteAnswer(`${ORDER_PATH}/receipt`, unknown.deps)).toBe(
+      "missing",
+    );
     const store = (): never => {
       throw new Error("no client");
     };
@@ -1212,7 +1226,9 @@ describe("the order page's copy", () => {
     CHECKOUT_NOTICES.confirming(ORDER_NUMBER),
     CHECKOUT_NOTICES.uncertain,
   ];
-  const all = [...linesOf({ ...ORDER_COPY }), ...notices];
+  /** The receipt (S1.8) is shown for a confirmed order only: its words are left out of the other states' rules. */
+  const { ORDER_RECEIPT, ...BEFORE_THE_RECEIPT } = ORDER_COPY;
+  const all = [...linesOf(BEFORE_THE_RECEIPT), ...notices];
   const unconfirmed = linesOf([ORDER_CONFIRMING, ORDER_FAILED, notices]);
 
   it("claims no payment and no confirmation in any line of the confirming and failed states", () => {
@@ -1239,7 +1255,14 @@ describe("the order page's copy", () => {
     expect(stillWaiting).toContain("do not need to pay again");
   });
 
-  it("promises nothing a later sprint makes true: no amount, email, receipt, sending or sample in any line", () => {
+  it("the receipt's lines claim no tax invoice, no amount and nothing of the prototype's sample", () => {
+    for (const line of linesOf(ORDER_RECEIPT)) {
+      expect(line).not.toContain("₹");
+      expect(line).not.toMatch(/invoice|\btax\b|gst|sample|demo/i);
+    }
+  });
+
+  it("promises nothing outside the receipt itself: no amount, email, receipt, sending or sample in any line", () => {
     for (const line of all) {
       expect(line).not.toContain("₹");
       expect(line).not.toMatch(/e-?mail|receipt|\bsent\b|\bsample\b/i);
@@ -1259,8 +1282,10 @@ describe("the order page's server render", () => {
   const ask = async (): Promise<OrderStatusAnswer> => ({
     status: "unavailable",
   });
+  const askDocument = async () => null;
   const render = (stored: OrderConfirmationRow) => {
-    const props = { view: orderViewOf(stored), token: TOKEN, ask };
+    const view = orderViewOf(stored);
+    const props = { view, token: TOKEN, ask, askDocument };
     return renderToStaticMarkup(createElement(OrderConfirmation, props));
   };
   /** The words a reader sees: the markup without its tags. */
@@ -1395,6 +1420,108 @@ describe("the order page's server render", () => {
       expect(html).not.toMatch(/href="\/track|<button|mailto:|tel:|@|\d{10}/);
       expect(html).not.toMatch(INTERNAL);
     }
+  });
+
+  describe("a confirmed order's receipt (S1.8)", () => {
+    const factsOf = (stored: OrderConfirmationRow): ReceiptFacts => ({
+      order_number: stored.order_number,
+      confirmed_at: NOW,
+      synthetic: stored.synthetic,
+      currency: "INR",
+      subtotal_paise: stored.subtotal_paise,
+      shipping_paise: stored.shipping_paise,
+      tax_paise: stored.tax_paise,
+      total_paise: stored.total_paise,
+      pincode: "400001",
+      payment_method: "upi",
+      items: stored.items,
+    });
+    const withReceipt = (
+      stored: OrderConfirmationRow,
+      document: "stored" | "waiting" | "missing" = "stored",
+    ) =>
+      renderToStaticMarkup(
+        createElement(OrderConfirmation, {
+          view: orderViewOf(stored),
+          token: TOKEN,
+          ask,
+          askDocument,
+          receipt: { receipt: receiptOf(factsOf(stored)), document },
+        }),
+      );
+
+    it("takes the panel's place, with the same rows and totals, the method, the PIN code and the journey", () => {
+      const html = withReceipt(PAID);
+      expect(html).toContain("<h1>A beautiful choice.</h1>");
+      expect(html).toContain("<h2>Your order receipt</h2>");
+      expect(html).not.toContain("order-panel");
+      expect(html).toContain("Order: <strong>AS-1001</strong>");
+      expect(textOf(html)).toContain("Payment method: UPI");
+      expect(textOf(html)).toContain("Delivery PIN: 400001");
+      expect(html.match(/<article /g)).toHaveLength(2);
+      expect(html).toContain("<dt>Artwork subtotal</dt><dd>₹61,000</dd>");
+      expect(html).toContain(
+        "<dt>Shipping &amp; tax</dt><dd>To be confirmed</dd>",
+      );
+      expect(html).toMatch(/<dt>Amount paid<\/dt><dd[^>]*>₹61,000<\/dd>/);
+      expect(html).toContain("Thank you for making room for art.");
+      expect(html).toContain("data-test-bag");
+      for (const { title } of JOURNEY.steps)
+        expect(textOf(html)).toContain(title);
+      expect(textOf(html)).not.toMatch(/invoice|sample|track your/i);
+    });
+
+    it("a test order's receipt says that it is one, and its amount is a test total", () => {
+      const html = withReceipt(CAPTURED);
+      expect(html).toContain(ORDER_COPY.ORDER_TEST.disclosure);
+      expect(html).toMatch(/<dt>Test total<\/dt><dd[^>]*>₹61,000<\/dd>/);
+      expect(html).not.toContain("Amount paid");
+    });
+
+    const { pdf: PDF_COPY, print } = ORDER_COPY.ORDER_RECEIPT;
+    // Without JavaScript the button could do nothing: it is not shown.
+    const PRINT_BUTTON = ` id="print-receipt">${print}</button><noscript><style>#print-receipt{display:none}</style></noscript></div>`;
+
+    it("its PDF is there: a plain link under the order's own address, beside the print button", () => {
+      const html = withReceipt(PAID, "stored");
+      expect(html).toContain(
+        ` id="download-receipt" href="${ORDER_PATH}/receipt">${PDF_COPY.download}</a>`,
+      );
+      expect(html).toContain(PRINT_BUTTON);
+      expect(html).not.toMatch(/disabled|flow-fine receipt-note/);
+    });
+
+    it("its PDF is being made: a button that waits, an empty live line, and the words for a page that cannot ask", () => {
+      const html = withReceipt(PAID, "waiting");
+      expect(html).toContain(
+        ` id="download-receipt" disabled="">${PDF_COPY.preparing}</button>`,
+      );
+      expect(html).toContain(PRINT_BUTTON);
+      expect(html).toContain(
+        '<p class="flow-fine receipt-note" role="status"></p>',
+      );
+      expect(html).toContain(
+        `<noscript><p class="flow-fine receipt-note">${PDF_COPY.waiting}</p></noscript>`,
+      );
+      expect(html).not.toContain(`${ORDER_PATH}/receipt`);
+    });
+
+    it("its PDF could not be made: no control for it, and the line that says so", () => {
+      const html = withReceipt(PAID, "missing");
+      expect(html).toContain(
+        `<p class="flow-fine receipt-note" role="status">${PDF_COPY.failed}</p>`,
+      );
+      expect(html).toContain(PRINT_BUTTON);
+      expect(html).not.toMatch(/download-receipt|<noscript><p/);
+    });
+
+    it("denied: an order that is not confirmed shows no receipt, even when it is handed one", () => {
+      for (const stored of [REPORTED, UNDER_REVIEW, row(), PAST]) {
+        const html = withReceipt(stored);
+        expect(html).not.toMatch(/Your order receipt|receipt-machine/);
+        expect(html).toContain("order-panel");
+      }
+    });
   });
 
   it("writes the order's date in the studio's time zone", () => {
