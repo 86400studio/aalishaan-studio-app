@@ -143,6 +143,78 @@ describe("GET /api/jobs/run", () => {
     },
   );
 
+  describe("the proof a Preview gives before it is sent a secret", () => {
+    const PREVIEW = {
+      CRON_SECRET: SECRET,
+      VERCEL_ENV: "preview",
+      VERCEL_URL: "aalishaan-studio-0a1b2c3d4-86400studios-projects.vercel.app",
+      VERCEL_GIT_COMMIT_SHA: "a".repeat(40),
+    };
+    const CHALLENGE = "0123456789abcdef".repeat(4);
+    const ask = async (
+      env: JobsRouteDependencies["env"] = PREVIEW,
+      challenge: string | null = CHALLENGE,
+      method = "OPTIONS",
+    ) => {
+      const d = deps({ env });
+      const request = new Request(URL_, {
+        method,
+        headers: challenge === null ? {} : { "x-worker-challenge": challenge },
+      });
+      const response = await handleJobsRun(request, d);
+      // Whatever is asked and answered: nothing is read and nothing runs.
+      expect(d.store).not.toHaveBeenCalled();
+      expect(d.run).not.toHaveBeenCalled();
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      return response;
+    };
+
+    it("allowed: the question under the worker's secret, for its own address and commit alone", async () => {
+      const response = await ask();
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      const { proof, ...rest } = JSON.parse(text) as Record<string, string>;
+      expect(rest).toEqual({ status: "ok" });
+      expect(proof).toMatch(/^[0-9a-f]{64}$/);
+      expect(text).not.toContain(SECRET);
+      const proofs = new Set([proof]);
+      for (const over of [
+        { CRON_SECRET: "d".repeat(48) },
+        { VERCEL_URL: "aalishaan-studio-zyxwv9876-86400studios-projects.v" },
+        { VERCEL_GIT_COMMIT_SHA: "b".repeat(40) },
+      ])
+        proofs.add((await (await ask({ ...PREVIEW, ...over })).json()).proof);
+      proofs.add((await (await ask(PREVIEW, "f".repeat(64))).json()).proof);
+      expect(proofs.size).toBe(5);
+    });
+
+    it.each<[string, Partial<JobsRouteDependencies["env"]>]>([
+      ["Production", { VERCEL_ENV: "production" }],
+      ["a computer of ours", { VERCEL_ENV: undefined }],
+      ["a deployment without the secret", { CRON_SECRET: undefined }],
+      ["one whose secret is too short", { CRON_SECRET: "c".repeat(31) }],
+      ["one that does not know its address", { VERCEL_URL: undefined }],
+      ["one that does not know its commit", { VERCEL_GIT_COMMIT_SHA: "" }],
+    ])("denied: %s gives none — 405, as before", async (_label, over) => {
+      const response = await ask({ ...PREVIEW, ...over });
+      expect(response.status).toBe(405);
+      expect(await response.json()).toEqual({ status: "method_not_allowed" });
+    });
+
+    it.each([null, "", "0", "f".repeat(63), "f".repeat(65), "G".repeat(64)])(
+      "denied: the question %j is none — 405",
+      async (challenge) => {
+        expect((await ask(PREVIEW, challenge)).status).toBe(405);
+      },
+    );
+
+    it("denied: no other method answers it, and it opens nothing for GET", async () => {
+      for (const method of ["POST", "PUT", "PATCH", "DELETE", "HEAD"])
+        expect((await ask(PREVIEW, CHALLENGE, method)).status).toBe(405);
+      expect((await ask(PREVIEW, CHALLENGE, "GET")).status).toBe(404);
+    });
+  });
+
   it("no privileged client, and a run that fails, are 503 without a detail", async () => {
     const none = await handleJobsRun(
       call("GET", `Bearer ${SECRET}`),

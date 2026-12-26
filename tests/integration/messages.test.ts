@@ -369,7 +369,7 @@ open("the confirmation email's one message", () => {
     expect((await taskRow("send_confirmation", order.id))?.status).toBe("done");
   });
 
-  it("cut off after the provider took it: the next worker, of a newer deployment, sends the same request — one email", async () => {
+  it("cut off after the provider took it: a newer deployment leaves it to a person, its own sends the same request — one email", async () => {
     const order = await confirmed();
     const { inbox, send } = provider();
     const first = await hold("send_confirmation", order.id);
@@ -389,11 +389,28 @@ open("the confirmation email's one message", () => {
         messageId: "it-late-answer",
       }),
     ).toEqual({ ok: false, refusal: "lease_lost" });
+    // A newer deployment: the link in that request leads to an address that is not its own. It sends and changes nothing.
+    const newer = vi.fn(send);
+    await mail(await hold("send_confirmation", order.id), newer, {
+      ...CONFIG,
+      linkOrigin:
+        "https://aalishaan-studio-zyxwv9876-86400studios-projects.vercel.app",
+    });
+    expect(newer).not.toHaveBeenCalled();
+    expect(await taskRow("send_confirmation", order.id)).toMatchObject({
+      status: "dead",
+      last_error: "link_not_allowed",
+    });
+    expect((await messageRows(order.id))[0]).toMatchObject({
+      status: "unknown",
+      attempts: 1,
+      link_origin: CONFIG.linkOrigin,
+    });
+    // Put back by a person for the deployment that began it, whose sender was changed since.
+    await requeue(order.id);
     const end = await mail(await hold("send_confirmation", order.id), send, {
       ...CONFIG,
       sender: "Somebody Else <other@example.test>",
-      linkOrigin:
-        "https://aalishaan-studio-zyxwv9876-86400studios-projects.vercel.app",
     });
     expect(end).toMatchObject({ ok: true, value: { outcome: "succeeded" } });
     expect(inbox).toHaveLength(1);
@@ -404,24 +421,6 @@ open("the confirmation email's one message", () => {
       attempts: 2,
       sender: CONFIG.sender,
       link_origin: CONFIG.linkOrigin,
-    });
-  });
-
-  it("denied: a message whose link would lead anywhere else is never sent; a person looks at it", async () => {
-    const order = await confirmed();
-    const send = vi.fn(provider().send);
-    await mail(await hold("send_confirmation", order.id), send, {
-      ...CONFIG,
-      linkOrigin: "https://unrelated.example.test",
-    });
-    expect(send).not.toHaveBeenCalled();
-    expect(await taskRow("send_confirmation", order.id)).toMatchObject({
-      status: "dead",
-      last_error: "link_not_allowed",
-    });
-    expect((await messageRows(order.id))[0]).toMatchObject({
-      status: "queued",
-      attempts: 0,
     });
   });
 

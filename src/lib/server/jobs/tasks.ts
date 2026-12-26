@@ -18,7 +18,7 @@ import {
   CONFIRMATION_TEMPLATE,
   renderConfirmation,
 } from "../email/confirmation-template";
-import { isEmailLinkOrigin, type EmailConfig } from "../email/config";
+import type { EmailConfig } from "../email/config";
 import type { PaymentsConfig } from "../payments/config";
 import {
   checkProviderPayments,
@@ -74,9 +74,10 @@ export type ConfirmationDependencies = {
  *   4. the request goes to the provider under the message's one key;
  *   5. what is known of it is recorded and the claim ends, together (`finishSend`).
  *
- * Cut off between 3 and 5, the message says "unknown" and the next worker sends the same bytes under the same key: the
- * provider answers with the first acceptance and sends nothing again. Once the provider may have forgotten the key the
- * database refuses the send, and the task is left for a person.
+ * Cut off between 3 and 5, the message says "unknown" and the next worker of the same deployment sends the same bytes
+ * under the same key: the provider answers with the first acceptance and sends nothing again. Another deployment cannot:
+ * the bytes hold the first one's address. Nor can anybody once the provider may have forgotten the key: the database
+ * refuses the send. Both are left for a person.
  */
 export async function runConfirmation(
   task: WorkTask,
@@ -101,9 +102,10 @@ export async function runConfirmation(
   // (Production sends nothing yet: the gate that made `config` is closed there.)
   if (message.recipient_policy !== "test_inbox")
     return store.settle(task, "dead", "recipient_not_allowed");
-  // The link opens the order for whoever has it: it is made for an address of this project and for no other, whatever an
-  // earlier deployment froze into the message.
-  if (!isEmailLinkOrigin(message.link_origin))
+  // The link opens the order for whoever has it, so it is made for this deployment's own address and for no other. A send
+  // that may have been taken holds the address of the deployment that made it, which may be deleted by now and its name
+  // somebody else's. That request is neither sent again nor changed: a person looks it up at the provider.
+  if (message.link_origin !== config.linkOrigin)
     return store.settle(task, "dead", "link_not_allowed");
   if (order.token_salt === null || order.token_hash === null)
     return store.settle(task, "dead", "link_missing");

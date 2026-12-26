@@ -22,7 +22,8 @@ import { paymentsGate, type PaymentsGate } from "../payments/config";
  * The link opens the order for whoever has it, so it may lead to this application alone. Its origin is the address
  * Vercel itself gives this one deployment (`VERCEL_URL`), and only when that is an address of this project — never a
  * setting somebody types, and never a request's Host header. It lasts as long as the code that sends the email: a
- * branch's address moves on with the next push. Production's origin comes with its opening.
+ * branch's address moves on with the next push. No other deployment makes a link to it (../jobs/tasks.ts). Production's
+ * origin comes with its opening.
  */
 
 export type EmailEnv = {
@@ -82,7 +83,7 @@ export function readEmailEnv(): EmailEnv {
   };
 }
 
-/** Whether an order's private link may lead to this origin: asked of the setting, and again of what a message holds. */
+/** Whether this is the form of an address that Vercel gives a deployment of this project. It does not say whose it is. */
 export function isEmailLinkOrigin(origin: string): boolean {
   return LINK_ORIGIN_PATTERN.test(origin);
 }

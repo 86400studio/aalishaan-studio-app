@@ -644,20 +644,6 @@ describe("send_confirmation — one email, also after a crash", () => {
     });
   });
 
-  it("a message another deployment began keeps that deployment's link: the request is the same", async () => {
-    const earlier =
-      "https://aalishaan-studio-zyxwv9876-86400studios-projects.vercel.app";
-    const { d } = confirmation(prepared({ link_origin: earlier }));
-    const mail = provider();
-    await runConfirmation(task(), {
-      store: d.store,
-      config: CONFIG,
-      send: mail.send,
-    });
-    expect(mail.inbox[0]).toContain(`${earlier}/order/${TOKEN}`);
-    expect(mail.inbox[0]).not.toContain(CONFIG.linkOrigin);
-  });
-
   it.each<[string, Parameters<typeof prepared>, string, string]>([
     [
       "a message meant for the customer",
@@ -671,6 +657,18 @@ describe("send_confirmation — one email, also after a crash", () => {
       [
         { link_origin: "https://unrelated.example" },
         { token_hash: "0".repeat(64) },
+      ],
+      "dead",
+      "link_not_allowed",
+    ],
+    [
+      // It has the form of an address of ours. Whose it is by now nobody knows: the deployment may be deleted.
+      "a send that another deployment of this project began and that may have been taken",
+      [
+        {
+          link_origin:
+            "https://aalishaan-studio-zyxwv9876-86400studios-projects.vercel.app",
+        },
       ],
       "dead",
       "link_not_allowed",

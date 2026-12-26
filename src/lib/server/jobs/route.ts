@@ -1,12 +1,12 @@
 import "server-only";
 
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 
 import * as Sentry from "@sentry/nextjs";
 
 import type { DeadLetter } from "@/lib/schemas/messages";
 
-import { isAuthorized } from "../catalogue-revalidation";
+import { isAuthorized, MIN_SECRET_LENGTH } from "../catalogue-revalidation";
 import { emailGate } from "../email/config";
 import { sendWithResend } from "../email/resend";
 import { privilegedPaymentStore } from "../payments/client";
@@ -31,18 +31,27 @@ import { runWorker, type RunResult, type TaskHandler } from "./worker";
  * `GET /api/jobs/run` — S1.8 (docs/TECH-ARCHITECTURE.md §3c; D-16). GET because Vercel Cron calls with GET. In this
  * order, before anything is read from the database:
  *
- *   1. only GET — every other method, HEAD included, is `405` and starts nothing;
+ *   1. only GET — every other method, HEAD included, is `405` and starts nothing. One exception, on a Preview alone:
+ *      an OPTIONS request that asks the deployment to prove what it is (`deploymentProof`);
  *   2. an exact `Authorization: Bearer <CRON_SECRET>`, compared in constant time (../catalogue-revalidation.ts
  *      `isAuthorized`: at least 32 characters). A missing or wrong credential and a deployment without the secret are
  *      the same generic `404`. Each environment has its own secret, so one environment's cannot start another's;
  *   3. the privileged client, whose identity check ties the deployment to its own project — else `503`.
  *
- * Nothing in the request but that header is read: no query, no body, no choice of task. The answer is counts only,
+ * Nothing else in the request is read: no query, no body, no choice of task. The answer is counts only,
  * `Cache-Control: no-store`. Deployment Protection is separate from this check and stays on.
  */
 
+export type JobsRouteEnv = {
+  CRON_SECRET?: string;
+  /** Vercel's own words on this deployment: "preview", its address without a scheme, its commit. */
+  VERCEL_ENV?: string;
+  VERCEL_URL?: string;
+  VERCEL_GIT_COMMIT_SHA?: string;
+};
+
 export type JobsRouteDependencies = {
-  env: { CRON_SECRET?: string };
+  env: JobsRouteEnv;
   store: () => WorkStore | null;
   run: (store: WorkStore) => Promise<RunResult>;
   report: (message: string) => void;
@@ -133,10 +142,53 @@ export async function alertOwner(
   return sent && untold.size === 0;
 }
 
+/** The header of the question, and its form: 32 random bytes (scripts/testing/trigger-worker.mjs). */
+const CHALLENGE_HEADER = "x-worker-challenge";
+const CHALLENGE = /^[0-9a-f]{64}$/;
+
+/**
+ * What a Preview answers the trigger before the trigger sends it any secret. A deployment's address outlives the
+ * deployment: Vercel deletes it, GitHub's record goes on calling it active (seen 2026-12-25), and a free name on
+ * vercel.app can be taken by anybody. So the trigger asks with a random number, and this is the number under the
+ * worker's own secret, together with what Vercel says this deployment is. Only a deployment that holds the secret can
+ * make it, and what one of them makes fits its own address and its own commit alone: passed on by another host, it
+ * proves nothing there. What a question and its answer do allow is guessing at the secret without asking again: so the
+ * secret is a random one of full length, never a chosen word (docs/ENV-VARS-SAFETY.md).
+ *
+ * Null, so `405` like any other method: outside a Preview (Vercel calls Production itself, by its own schedule), without
+ * the secret, without a whole identity, and for a question of any other form.
+ */
+export function deploymentProof(
+  challenge: string | null,
+  env: JobsRouteEnv,
+): string | null {
+  const { CRON_SECRET, VERCEL_ENV, VERCEL_URL, VERCEL_GIT_COMMIT_SHA } = env;
+  if (VERCEL_ENV !== "preview" || !VERCEL_URL || !VERCEL_GIT_COMMIT_SHA)
+    return null;
+  if (!CRON_SECRET || CRON_SECRET.length < MIN_SECRET_LENGTH) return null;
+  if (challenge === null || !CHALLENGE.test(challenge)) return null;
+  return createHmac("sha256", CRON_SECRET)
+    .update(
+      [
+        "aalishaan-worker-proof-v1",
+        challenge,
+        VERCEL_ENV,
+        VERCEL_URL,
+        VERCEL_GIT_COMMIT_SHA,
+      ].join("\n"),
+    )
+    .digest("hex");
+}
+
 function defaultDependencies(): JobsRouteDependencies {
   const report = (message: string) => console.error(message);
   return {
-    env: { CRON_SECRET: process.env.CRON_SECRET },
+    env: {
+      CRON_SECRET: process.env.CRON_SECRET,
+      VERCEL_ENV: process.env.VERCEL_ENV,
+      VERCEL_URL: process.env.VERCEL_URL,
+      VERCEL_GIT_COMMIT_SHA: process.env.VERCEL_GIT_COMMIT_SHA,
+    },
     store: privilegedWorkStore,
     run: (store) =>
       runWorker({
@@ -165,6 +217,13 @@ export async function handleJobsRun(
   request: Request,
   deps: JobsRouteDependencies = defaultDependencies(),
 ): Promise<Response> {
+  if (request.method === "OPTIONS") {
+    const proof = deploymentProof(
+      request.headers.get(CHALLENGE_HEADER),
+      deps.env,
+    );
+    if (proof !== null) return answer(200, { status: "ok", proof });
+  }
   if (request.method !== "GET")
     return answer(405, { status: "method_not_allowed" }, { Allow: "GET" });
   if (!isAuthorized(request.headers.get("authorization"), deps.env.CRON_SECRET))

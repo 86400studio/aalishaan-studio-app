@@ -1,18 +1,21 @@
 # The Preview's pending-work worker (S1.8; docs/PROJECT-STATUS.md D-16): every five minutes, GET /api/jobs/run on the
 # Preview deployment of one approved commit. Production has its own schedule (vercel.json, Vercel Cron) and its own
-# secret, so this one starts nothing there. scripts/testing/trigger-worker.mjs sends the two secrets only to the address
-# that GitHub's record of the deployments gives for that commit, for 30 days from its build at most, and never on to
-# where a redirect points. A later push to the same branch changes nothing here: it is not approved.
+# secret, so this one starts nothing there. scripts/testing/trigger-worker.mjs takes the address that GitHub's record of
+# the deployments gives for that commit, for 30 days from its build at most. It sends the two secrets there only after
+# the deployment has proven, to a question that carries none, that it is this one and still there; and never on to where
+# a redirect points. A later push to the same branch changes nothing here: it is not approved.
 #
 # GitHub runs a schedule from the default branch only, so this one starts after the merge. It may run late or be
 # skipped, and GitHub switches it off after 60 days without activity in the repository: nothing is lost, the work
 # waits in the database.
 #
-# It does nothing until the owner has set the repository variable PREVIEW_WORKER_SHA (the approved commit) and the two
-# secrets PREVIEW_CRON_SECRET and VERCEL_AUTOMATION_BYPASS_SECRET. No other secret is given to it: no database key,
-# no email key. To stop it, delete the variable or disable the workflow; to stop the work itself, pause the worker
-# (docs/HANDOFF.md). Stop it before any integration test run against TEST, whose tasks lie in the same table, and
-# before any migration there: the approved commit does not know it.
+# It does nothing until the owner has set the repository variable PREVIEW_WORKER_SHA (the approved commit) and the
+# two secrets PREVIEW_CRON_SECRET and VERCEL_AUTOMATION_BYPASS_SECRET. Vercel must also let the question through:
+# the path /api/jobs/run in the project's OPTIONS Allowlist (docs/HANDOFF.md §4); without it every run fails, and no
+# secret is sent. No other secret is given to the workflow: no database key, no email key. To stop it, delete the
+# variable or disable the workflow; to stop the work itself, pause the worker (docs/HANDOFF.md). Stop it before any
+# integration test run against TEST, whose tasks lie in the same table, and before any migration there: the approved
+# commit does not know it.
 name: Preview worker
 
 on:
