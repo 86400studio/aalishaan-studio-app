@@ -8,16 +8,20 @@ import { createPaymentStore, type PaymentStore } from "./store";
  * to the adapter as the one capability it needs: a function call by name. Only the SQLSTATE of a database error is
  * passed on; its message, detail and hint stay here, unread. `null` when the privileged client cannot be made
  * (the configuration is missing or does not resolve to the project this deployment must use).
+ *
+ * `limitMs` bounds the calls that BOUNDED_READS leaves unbounded. Only the worker gives one (../jobs/route.ts): what a
+ * write that was cut off has done does not matter there — the task is tried again and judged from the start.
  */
-export function privilegedPaymentStore(): PaymentStore | null {
+export function privilegedPaymentStore(limitMs?: number): PaymentStore | null {
   const privileged = createPrivilegedClient();
   if (!privileged.ok) return null;
   const { client } = privileged;
   return createPaymentStore(async (name, args) => {
     const call = client.rpc(name, args);
-    const { data, error } = await (BOUNDED_READS.has(name)
-      ? call.abortSignal(AbortSignal.timeout(ORDER_READ_TIMEOUT_MS))
-      : call);
+    const limit = BOUNDED_READS.has(name) ? ORDER_READ_TIMEOUT_MS : limitMs;
+    const { data, error } = await (limit === undefined
+      ? call
+      : call.abortSignal(AbortSignal.timeout(limit)));
     return { data, error: error ? { code: error.code } : null };
   });
 }

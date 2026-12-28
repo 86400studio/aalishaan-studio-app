@@ -1075,7 +1075,7 @@ describe("the retry rule — a linked, pending, unexpired order", () => {
       ok(CONFIRMED_ORDER),
       confirmed(ORDER_PATH),
     ],
-    ["of an order expired meanwhile", ok(EXPIRED_ORDER), HELD],
+    ["of an order expired meanwhile", ok(EXPIRED_ORDER), confirming(null)],
   ])(
     "after a recorded hold, a read that is %s is still no launch",
     async (_label, answer, expected) => {
@@ -1244,7 +1244,6 @@ describe("the retry rule — when the provider is not asked", () => {
       confirming(ORDER_PATH),
     ],
     ["a failed order", orderRead({ paymentStatus: "failed" }), HELD],
-    ["an expired order", EXPIRED_ORDER, HELD],
     [
       "a failed order that still carries a hold",
       { ...review("capture_unverified"), paymentStatus: "failed" },
@@ -1264,6 +1263,18 @@ describe("the retry rule — when the provider is not asked", () => {
       expectNoLaunch(result);
     },
   );
+
+  // S1.8: the expiry job closed it. A payment can still have reached Razorpay since, so the provider is asked first.
+  it("an expired order is asked about once more, and only then may the customer start again", async () => {
+    attemptIs(EXPIRED_ORDER);
+    orderReads(ok(EXPIRED_ORDER));
+    providerLists(FAI);
+    const result = await resume();
+    expect(result).toStrictEqual({ status: "expired" });
+    expect(d.fetchPayments).toHaveBeenCalledTimes(1);
+    expect(d.payments.recordProviderCheck).not.toHaveBeenCalled();
+    expectNoLaunch(result);
+  });
 
   // Under review without a hold or a payment on record, an order whose attempt was never linked (an S1.6 anomaly
   // closed for a person — a link conflict, a credentials refusal) has no provider order to ask about: held. The same
@@ -1434,7 +1445,7 @@ describe("a review beside money is a payment being checked — never a usable fo
     },
   );
 
-  it("an order no longer pending stays held after the provider showed a payment for it", async () => {
+  it("an expired order the provider shows a payment for is confirming — never a second start", async () => {
     providerLists(CAP, AUT);
     d.payments.recordProviderCheck.mockResolvedValue(
       ok({
@@ -1445,7 +1456,10 @@ describe("a review beside money is a payment being checked — never a usable fo
       }),
     );
     orderReads(ok(EXPIRED_ORDER));
-    expect(await resume()).toStrictEqual(HELD);
+    const result = await resume();
+    expect(result).toStrictEqual(confirming(null));
+    expect(resumeStep(result)).toMatchObject({ do: "notice", block: true });
+    expectNoLaunch(result);
   });
 });
 
@@ -1646,7 +1660,7 @@ describe("a verified return on record — the order's link on every later read (
     expect(d.payments.returnVerified).not.toHaveBeenCalled();
   });
 
-  // Under review and no longer pending: S1.7 writes no such payment status (only `captured`); S1.8's expiry job will.
+  // Under review and expired: the expiry job (S1.8) closed the order, and a payment for it was reported afterwards.
   // A verified return on record stands there for a payment the customer made, as a reported payment already does.
   describe("an order under review that is no longer pending", () => {
     const EXPIRED_FLAGGED = orderRead({
@@ -1664,19 +1678,21 @@ describe("a verified return on record — the order's link on every later read (
       expectProviderNotAsked();
     });
 
-    it("with none is held, as before", async () => {
+    it("with none is confirming without a link — a payment may be there, so no second start", async () => {
       attemptIs(EXPIRED_FLAGGED);
       orderReads(ok(issued(EXPIRED_FLAGGED)));
       evidence(ok(false));
-      expect(await resume()).toStrictEqual(HELD);
+      const result = await resume();
+      expect(result).toStrictEqual(confirming(null));
+      expect(resumeStep(result)).toMatchObject({ do: "notice", block: true });
     });
 
-    it("whose evidence cannot be read is uncertain — never held beside a usable form", async () => {
+    it("whose evidence cannot be read is confirming without a link — never held beside a usable form", async () => {
       attemptIs(EXPIRED_FLAGGED);
       orderReads(ok(issued(EXPIRED_FLAGGED)));
       evidence({ ok: false, refusal: "unavailable" });
       const result = await resume();
-      expect(result).toStrictEqual(UNCERTAIN);
+      expect(result).toStrictEqual(confirming(null));
       expect(resumeStep(result)).toMatchObject({ do: "notice", block: true });
       expect(d.report).toHaveBeenCalledWith(
         "[checkout] return evidence unread (unavailable)",

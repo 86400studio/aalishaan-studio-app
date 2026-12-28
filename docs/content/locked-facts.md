@@ -102,11 +102,11 @@ Use these sentences as written. They are the only approved specification wording
 
 | Fact | Value | Source |
 |---|---|---|
-| Support email | **info@aalishaanstudio.com** | `prototype/scripts/build-pending.cjs` line 35 (Contact page `mailto:`); `prototype/scripts/build-about-hub.cjs` line 14; `prototype/shared/commerce-r9.js` line 29 (receipt); `prototype/shared/receipt-pdf.js` line 16 |
+| Support email | **hello@aalishaanstudio.com** (the owner, 2026-12-23). *Before:* info@aalishaanstudio.com, which the frozen prototype still shows: a page ported from it takes the address from this row | `docs/PROJECT-STATUS.md` D-83. The earlier one: `prototype/scripts/build-pending.cjs` line 35 (Contact page `mailto:`); `prototype/scripts/build-about-hub.cjs` line 14; `prototype/shared/commerce-r9.js` line 29 (receipt); `prototype/shared/receipt-pdf.js` line 16 |
 | Support phone | **+91 9137624394** (display) / `tel:+919137624394` (link) | same four files |
 | Where they appear in the prototype | Contact & Support page, the 7 policy pages (policy contact block from `build-about-hub.cjs`), order receipt page, receipt PDF. **Not** in the shared footer (`prototype/index.html` has no `mailto:`/`tel:`) | verified 2026-09-16 |
 | Brand name | Aalishaan Studio | `prototype/index.html`; `prototype/assets/brand/aalishaan-studio.png` (2172 × 724, D-PRE-07) |
-| Production domain | TBD — decision D-04 (lean `aalishaanstudio.com`, the mail domain above) | `docs/PROJECT-STATUS.md` §8a |
+| Production domain | `aalishaanstudio.com`, bought by the owner (2026-12-23); www or the plain address is open until S3.4. *Before:* TBD — decision D-04 (lean `aalishaanstudio.com`, the mail domain above) | `docs/PROJECT-STATUS.md` §8a |
 | Seller legal identity, address, registrations | **Not a fact** — owner input OI-01 | `docs/PROJECT-STATUS.md` §8b |
 | Social profile URLs | None — deferred by the owner; five footer icons have no destinations and no dummy links are created | D-PRE-12; OI-13 |
 
@@ -177,9 +177,10 @@ Labels below are implemented verbatim in the production Admin. Rows marked **PRO
 |---|---|---|
 | Payments | **Razorpay** | D-PRE-01; AF1 §1; `prototype/PAGE-TRACKER.md` line 58 |
 | Delivery | **Shiprocket** | D-PRE-01; AF1 §1 |
-| Transactional email | TBD — decision D-06 (lean Resend); OI-09 for sender and templates | `docs/PROJECT-STATUS.md` §8a |
+| Transactional email | **Resend**, on the owner's own account (the owner, 2026-12-22: D-80, which resolves D-06). Sender and templates stay open: OI-09. *Before:* TBD — decision D-06 (lean Resend); OI-09 for sender and templates | `docs/PROJECT-STATUS.md` §8a |
 | WhatsApp / SMS | Not configured in V1 (optional, separately approved — D-PRE-22). The final Admin shows WhatsApp and SMS cards in Connections as optional and not configured, and the customer-profile composer only opens a draft in the staff member's own app, logged "Compose opened - delivery not verified" — no integration in V1 (D-33) | AF1 S3 (line 125); `prototype/admin/workspace-admin.js` line 35; `prototype/admin/workspace.js` line 52; `docs/ROADMAP.md` S2.18 |
-| Razorpay capture mode, refund/settlement configuration; Shiprocket status mapping | **Not a fact** — owner input OI-08; decision D-21 | `docs/PROJECT-STATUS.md` §8 |
+| Razorpay capture mode | **Automatic capture** (the owner, 2026-11-22: D-21). *Before:* **Not a fact** — owner input OI-08; decision D-21, in one row with the next | `docs/PROJECT-STATUS.md` §8a |
+| Razorpay refund/settlement configuration; Shiprocket status mapping | **Not a fact** — owner input OI-08 | `docs/PROJECT-STATUS.md` §8 |
 | Hosting | Vercel (Preview + Production); Supabase TEST/PROD | `docs/PROJECT-STATUS.md` §8a D-01, D-03, D-05 (leans, confirmed at S0.0) |
 | Prototype hosting (reference only) | GitHub Pages via Actions, https://86400studio.github.io/aalishaan-studio/ — static preview, not application hosting | D-PRE-15; `prototype/README.md` |
 | Paid accounting / helpdesk subscription | None is a V1 dependency | D-PRE-10 |
@@ -205,7 +206,7 @@ These appear in the prototype only as "To be confirmed", "pending" or sample val
 | Razorpay / Shiprocket account configuration | Connections cards read "Not configured" until a demo outcome is recorded (the cards read `providerChecks`, not the seeded `connections` values — 'Simulation only' for Razorpay and Shiprocket, 'Sender/provider input needed' for Email — which the final Admin never displays; `prototype/admin/workspace-admin.js` line 36, `state.js` line 24); no provider is contacted | OI-08 | S1.7, S2.4, S2.9, S2.16 (synthetic / test mode) → S3.3 |
 | Waiting-list customer copy — capacity notice title / body / button, success line, resume-link states, reopening-email subject; the checkout payment-policy line; the two FAQ entries; the privacy and cookies sentences | Drafted in prototype E10 (`prototype/shared/intake-e10.js`, `prototype/admin/e10-additions.js`, `prototype/scripts/checkout-r9.cjs`, `prototype/scripts/build-pending.cjs`) — **draft, not approved copy** | NS-12–NS-15 (owner approval) | S1.3 / S1.6 (payment line, FAQ, policy sentences), S2.21 → S3.1 |
 | Waiting-list retention period | The prototype's Waiting list notice says 90 days — a lean | OI-10 | S2.21 → S3.1 |
-| Production domain | `[DOMAIN]` placeholder | D-04 | S3.3 / S3.4 |
+| ~~Production domain~~ — supplied 2026-12-23 (§7); still open: www or the plain address | `[DOMAIN]` placeholder | D-04 | S3.3 / S3.4 |
 | Charsen display font licence | "Demo for Personal Use" | D-13 | S3.1 (flagged from S1.3) |
 
 ## 12. Change log
@@ -217,4 +218,7 @@ These appear in the prototype only as "To be confirmed", "pending" or sample val
 | 2026-09-23 | Reference revision → E10 (E9 + the three additions: order-intake pause and waiting list, online-only payment line with a WhatsApp contact, Payment-stage Refunds & remedies block). §6 waiting-list validation and payment-policy rows; §9a Order intake, Waiting list and Refunds & remedies rows; manifest names updated; §11 draft-copy and retention rows. | D-37, D-38, D-39 |
 | 2026-10-05 | §6 "Order-number format" row (this entry first said §9; corrected 2026-10-13): the app format settled at S1.1 — `AS-` + a gapless number from 1001 issued by `next_order_number()` at order insert, and the confirmation route's token stored only as `orders.confirmation_token_hash` (the D-09 pointer; S1.1, PR #18, merged 2026-10-11). This change-log row was added on 2026-10-12 at the S1.2 step-0 reconciliation — the S1.1 edit carried none. | D-09 |
 | 2026-10-29 | §5 "Home specification strip" row: the sixth item added in Home's order (third, after "Protective glazing") — "Hanging specification — Hanging hardware fitted to the back of the frame." (`prototype/index.html` lines 576–577, inside the range the row cites). The row had listed five of Home's six items; found by the S1.3 VS Code leg's audit and put to the owner, who decided on 2026-10-19 to add it; added on 2026-10-29 at the S1.4 step-0 reconciliation. Home already shows the item verbatim (`src/content/public/home.ts`), so nothing on the site changes. | `docs/PROJECT-STATUS.md` §5 #28 (the owner, 2026-10-19) |
+| 2026-12-23 | §7: the support email is `hello@aalishaanstudio.com` in place of `info@`; the production domain is bought | D-83; D-04 (the owner, during S1.8) |
+| 2026-12-23 | §10: the email provider and Razorpay's capture mode show the owner's decisions; both rows still called them open. No page shows either, so nothing on the site changes | D-80, D-21; the owner allowed this edit (D-85) |
+
 Next step → new or missing strings go to `docs/content/new-strings.md`; owner inputs are tracked in `docs/PROJECT-STATUS.md` §8b.

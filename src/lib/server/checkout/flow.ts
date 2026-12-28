@@ -95,11 +95,12 @@ import {
  *     money that is not the stored intent, a review a person resolves (0006) — and the answer is `confirming`;
  *   - a payment still in flight, or no usable answer → no launch: `uncertain`. Not known is never "not paid".
  * An order that is not payable from here says what it is: `confirmed` (a verified captured payment), `confirming`
- * (any review of a pending order whose attempt is linked to a provider order — a payment may exist for it, so a
- * review is never "held" beside a usable form, and Razorpay is not asked again on reload: the independent review's
+ * (any review of a pending or expired order whose attempt is linked to a provider order — a payment may exist for it,
+ * so a review is never "held" beside a usable form, and Razorpay is not asked again on reload: the independent review's
  * round 2, finding 3 — or a hold, or a review beside a payment on record), `uncertain` when the order's details
- * cannot be read while it is pending or captured, otherwise `held` (a review of an order whose attempt was never
- * linked: no provider order exists to hold a payment).
+ * cannot be read while it is pending, captured or expired, otherwise `held` (a review of an order whose attempt was
+ * never linked: no provider order exists to hold a payment). S1.8: an order the expiry job has closed, under no review,
+ * is asked about at Razorpay once more and only then answered `expired`.
  *
  * **S1.7 — the verified return** (`verifyCheckoutReturn`). Razorpay's window hands the page a payment id and a
  * signature. The server verifies that signature against the provider order id IT stored for the attempt the caller
@@ -296,7 +297,8 @@ async function orderPathFor(
  * with no signal in its counts, is `confirming` too when a verified return of it stands on record, whatever that
  * payment's status is now — asked only for a linked attempt, the only kind a return can have; a read that fails is
  * `uncertain`, never `held` beside a usable form. No S1.7 function writes such a status (only `captured`): this keeps
- * a return and a later reload of such an order saying the same thing once S1.8's expiry does. Null otherwise: the
+ * a return and a later reload of such an order saying the same thing. (S1.8's expiry writes `expired`: such an order
+ * is flagged only for a payment that came after all, and is `confirming` like a pending one.) Null otherwise: the
  * caller decides (`notPayable` answers `held`). The order's link is `orderPathFor`'s.
  */
 async function standingOfOrder(
@@ -315,8 +317,9 @@ async function standingOfOrder(
     };
   if (!order.needsReview) return null;
   const { reported, authorized, captured } = order.payments;
+  // S1.8: an expired order is flagged only for a payment that came after all, so it is answered as a pending one is.
   if (
-    (order.paymentStatus === "pending" &&
+    ((order.paymentStatus === "pending" || order.paymentStatus === "expired") &&
       (linked || order.paymentHold !== null)) ||
     reported + authorized + captured > 0
   )
@@ -342,15 +345,28 @@ async function standingOfOrder(
 /**
  * An order that is no longer pending, or is under review: `confirmed`, `confirming` (see `standingOfOrder`),
  * otherwise `held`. Never a launch, and never a question to Razorpay. When its detail cannot be read, an order the
- * attempt reads as pending (it may be on a hold — a payment known and being confirmed) or as captured (a confirmed
- * order must never leave a usable form) is `uncertain` — no new payment from the page; any other is `held`.
+ * attempt reads as pending (it may be on a hold — a payment known and being confirmed), as captured (a confirmed
+ * order must never leave a usable form) or as expired (a late payment may be what it is reviewed for) is `uncertain`
+ * — no new payment from the page; any other is `held`.
+ *
+ * S1.8 — the one exception: an order the expiry job closed, under no review, is answered as one whose deadline has
+ * passed (`relaunch`): Razorpay is asked first, because a payment made at the last moment must never be answered with
+ * "start again".
  */
 async function notPayable(
   state: AttemptState,
   step: Step,
 ): Promise<CheckoutActionResult> {
+  if (
+    state.paymentStatus === "expired" &&
+    !state.needsReview &&
+    state.providerOrderState === "linked"
+  )
+    return relaunch(state, step);
   const unread: CheckoutActionResult =
-    state.paymentStatus === "pending" || state.paymentStatus === "captured"
+    state.paymentStatus === "pending" ||
+    state.paymentStatus === "captured" ||
+    state.paymentStatus === "expired"
       ? { status: "uncertain" }
       : { status: "held" };
   const payments = step.deps.payments();
@@ -374,6 +390,9 @@ function credentialsOf(config: CheckoutConfig): RazorpayCredentials {
 
 /** Launch data for a linked order — or why it is not payable from here. */
 function launchOf(state: AttemptState, step: Step): CheckoutActionResult {
+  // S1.8: the expiry job has closed the order (0011 `order_expire`): the same answer as a deadline that has passed.
+  if (state.paymentStatus === "expired" && !state.needsReview)
+    return { status: "expired" };
   if (state.paymentStatus !== "pending" || state.needsReview)
     return { status: "held" };
   if (state.providerOrderId === null || state.expiresAt === null)
@@ -580,6 +599,8 @@ async function relaunch(
       // never "expired" either (the review of 2026-11-26, finding 5).
       const standing = await standingOfOrder(order, true, step, source);
       if (standing !== null) return standing;
+      // S1.8: closed by the expiry job, under no review, and Razorpay has just said again that it holds no payment.
+      if (order.paymentStatus === "expired") return { status: "expired" };
       if (
         order.paymentStatus !== "pending" ||
         order.fulfilmentStatus !== "pending_payment" ||
@@ -612,7 +633,7 @@ async function relaunch(
       const source = evidenceOnRecord(payments, step);
       return (
         (await standingOfOrder(order, true, step, source)) ??
-        (order.paymentStatus === "pending"
+        (order.paymentStatus === "pending" || order.paymentStatus === "expired"
           ? {
               status: "confirming",
               order_number: order.orderNumber,

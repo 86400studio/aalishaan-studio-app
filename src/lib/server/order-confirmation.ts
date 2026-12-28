@@ -92,11 +92,14 @@ export async function readOrder(
     : { status: "not_found" };
 }
 
-/** The one shape of an order page's path: `/order/<one segment>` (a trailing slash is the same page). */
-const ORDER_PAGE_PATH = /^\/order\/([^/]+)\/?$/;
+/**
+ * The two shapes of an order's paths: its page, `/order/<one segment>`, and — since S1.8 — its receipt's download,
+ * `/order/<the same segment>/receipt` (a trailing slash is the same path).
+ */
+const ORDER_PAGE_PATH = /^\/order\/([^/]+)(?:\/receipt)?\/?$/;
 
 /**
- * A path no route answers — two segments under `/order`, where only `/order/[token]` exists. Rewriting a request to
+ * A path no route answers — two segments under `/order`, where only `/order/[token]` and its `/receipt` exist. Rewriting a request to
  * it is how the proxy asks the framework for its own 404: the designed page, rendered on the server, status 404.
  */
 export const MISSING_ORDER_REWRITE = "/order/missing/order";

@@ -29,6 +29,11 @@ const nextConfig: NextConfig = {
   // carry the attempt key and what the customer typed, and the staff sign-in carries a password — none of it
   // belongs in a terminal or a pasted log. (Development only; `next start` and Vercel never log arguments.)
   logging: { serverFunctions: false },
+  // S1.8: the receipt's font files are read from disk when a PDF is made (src/lib/server/receipts/pdf.tsx), which the
+  // build cannot see from the code: they ship with the worker's function, their licence beside them.
+  outputFileTracingIncludes: {
+    "/api/jobs/run": ["./src/lib/server/receipts/fonts/*"],
+  },
   experimental: {
     // S1.3: one designed 404 for every unmatched URL, served by src/app/global-not-found.tsx with its own document;
     // there is no root not-found.tsx, which would sit in every route's tree and take its fonts and sheets there.

@@ -282,10 +282,11 @@ describe("no client module imports the SDK statically", () => {
       .sort();
   }
 
-  it("only src/lib/sentry-browser.ts and the server hook import any @sentry/ package (from, side effect or re-export)", async () => {
+  it("only src/lib/sentry-browser.ts, the server hook and the worker's route (its owner alert, S1.8) import any @sentry/ package (from, side effect or re-export)", async () => {
     expect(await sourcesMatching(/(?:from|import)\s*["']@sentry\//)).toEqual([
       "instrumentation.ts",
       "lib/sentry-browser.ts",
+      "lib/server/jobs/route.ts",
     ]);
   });
 

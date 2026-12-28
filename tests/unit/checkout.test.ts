@@ -853,7 +853,8 @@ describe("resumeCheckout — by the attempt key alone", () => {
     ["under review", { needsReview: true }, "held"],
     ["captured", { paymentStatus: "captured" }, "held"],
     ["failed", { paymentStatus: "failed" }, "held"],
-    ["expired by status", { paymentStatus: "expired" }, "held"],
+    // S1.8: the expiry job closed it, unpaid — the customer is told to start again.
+    ["expired by status", { paymentStatus: "expired" }, "expired"],
     ["past its deadline", { expiresAt: new Date(NOW.getTime()) }, "expired"],
   ])(
     "a linked order that is %s gives no launch data",

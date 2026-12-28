@@ -9,7 +9,7 @@
 /** NS-01 — the contact enquiry form, disabled until S2.13. */
 export const CONTACT_FORM = {
   notice:
-    "This form is not connected yet. Nothing is sent or saved from this page. Write to info@aalishaanstudio.com or call +91 9137624394.",
+    "This form is not connected yet. Nothing is sent or saved from this page. Write to hello@aalishaanstudio.com or call +91 9137624394.",
   submit: "Send enquiry",
 } as const;
 

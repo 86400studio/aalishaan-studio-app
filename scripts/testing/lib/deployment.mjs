@@ -6,7 +6,8 @@
  * the configured target against the GitHub Deployments API of this repository: Vercel's Git integration
  * records every deployment there with its full commit SHA, its environment ("Preview" or "Production")
  * and, in the deployment status, the immutable deployment URL. The candidate SHA, the environment and the
- * exact origin must all agree.
+ * exact origin must all agree. Whoever may write deployments in the repository can add a record or a status
+ * with any URL, so both count only when Vercel's own GitHub app published them (S1.8, D-90).
  *
  * Assumptions recorded here: the repository is public (D-02), so the read needs no credential — the
  * unauthenticated GitHub limit is 60 requests per hour per address and a run uses two or three; an
@@ -24,6 +25,8 @@ export const PRODUCTION_HOSTS = Object.freeze([
   "aalishaan-studio-app.vercel.app",
 ]);
 export const SHA = /^[0-9a-f]{40}$/;
+/** Vercel's GitHub app (https://github.com/apps/vercel), as the API names it: https://api.github.com/users/vercel[bot]. */
+const PUBLISHER = Object.freeze({ id: 35613825, login: "vercel[bot]" });
 
 /**
  * @param {string | undefined} value
@@ -142,8 +145,47 @@ function isRecord(value) {
 }
 
 /**
- * Reads this repository's GitHub deployments for one commit and, for each, the first successful status
- * with its deployment URL. `token` is the optional read-only GITHUB_TOKEN (rate limit only).
+ * Whether Vercel's app published this deployment or status.
+ * @param {Record<string, unknown>} record
+ */
+function byVercel({ creator }) {
+  return (
+    isRecord(creator) &&
+    creator.id === PUBLISHER.id &&
+    creator.login === PUBLISHER.login
+  );
+}
+
+/**
+ * The URL in the newest successful status, when Vercel published it for the Preview environment. A status can
+ * name another publisher, another environment or no URL: then there is none, and no older status is asked.
+ * One that GitHub calls `inactive` has none either, whatever it was before.
+ * @param {unknown} statuses the newest first, as GitHub lists them
+ * @returns {string | null}
+ */
+function publishedUrl(statuses) {
+  if (!Array.isArray(statuses)) return null;
+  const last = statuses.find(
+    (status) =>
+      !isRecord(status) ||
+      status.state === "inactive" ||
+      status.state === "success",
+  );
+  return isRecord(last) &&
+    last.state === "success" &&
+    byVercel(last) &&
+    last.environment === "Preview" &&
+    typeof last.environment_url === "string" &&
+    last.environment_url !== ""
+    ? last.environment_url
+    : null;
+}
+
+/**
+ * Reads this repository's GitHub deployments for one commit and, for each that Vercel published, the URL of its
+ * newest successful status (`publishedUrl`). It says where the commit was deployed, not that it is still there:
+ * GitHub goes on calling a deployment active after Vercel has deleted it (seen 2026-12-25). `token` is the
+ * optional read-only GITHUB_TOKEN (rate limit only).
  * @param {{ sha: string, fetchImpl?: typeof fetch, token?: string, timeoutMs?: number }} options
  * @returns {Promise<DeploymentEvidence[]>}
  */
@@ -195,20 +237,6 @@ export async function fetchPreviewEvidence(options) {
     const statuses = await getJson(
       `/repos/${REPOSITORY}/deployments/${deployment.id}/statuses?per_page=10`,
     );
-    let environmentUrl = null;
-    if (Array.isArray(statuses)) {
-      for (const status of statuses) {
-        if (
-          isRecord(status) &&
-          status.state === "success" &&
-          typeof status.environment_url === "string" &&
-          status.environment_url !== ""
-        ) {
-          environmentUrl = status.environment_url;
-          break;
-        }
-      }
-    }
     evidence.push({
       id: deployment.id,
       sha: typeof deployment.sha === "string" ? deployment.sha : "",
@@ -218,7 +246,7 @@ export async function fetchPreviewEvidence(options) {
           ? deployment.environment
           : "",
       productionEnvironment: deployment.production_environment === true,
-      environmentUrl,
+      environmentUrl: byVercel(deployment) ? publishedUrl(statuses) : null,
       createdAt:
         typeof deployment.created_at === "string" ? deployment.created_at : "",
     });

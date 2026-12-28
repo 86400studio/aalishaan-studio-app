@@ -2,14 +2,15 @@
  * About hub, About the Studio, Contact, Track and the recovery pages — verbatim from the generated prototype
  * pages and their build sources (docs/APPROVED-INPUTS.md §2 row 6): prototype/scripts/build-about-hub.cjs,
  * studio-content.cjs, build-pending.cjs (contact) and build-shop-flow.cjs (track, 404, 500). The studio
- * contact details are locked facts (docs/content/locked-facts.md §7).
+ * contact details are locked facts (docs/content/locked-facts.md §7): the email address is the owner's of
+ * 2026-12-23 (D-83), the frozen pages still show the earlier one.
  */
 
 import { HELP_QUESTIONS } from "./help";
 import { POLICIES, SHIPPING_INDEX_INTRO } from "./policies";
 
 export const CONTACT_DETAILS = {
-  email: "info@aalishaanstudio.com",
+  email: "hello@aalishaanstudio.com",
   phoneDisplay: "+91 9137624394",
   phoneHref: "tel:+919137624394",
 } as const;

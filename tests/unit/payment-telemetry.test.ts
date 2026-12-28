@@ -18,7 +18,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  *   4. The route's own protections: its three response headers, a per-request page that is never indexed and never
  *      sent as a referrer, metadata without a token, and an error for an unreadable order that names no token.
  *   5. Logs: every `report(...)` in the payment and order modules passes fixed text with enumerated codes only.
- *   6. No order-page module writes to browser storage, and the token is handed to the status question alone.
+ *   6. No order-page module writes to browser storage, and the token is handed to the status question and, since S1.8,
+ *      the receipt's own address alone.
  *
  * Beyond the fields the scrubbers name (addresses lose their query and fragment there), a last pass covers every
  * string of plain data in an event and in a breadcrumb — a console call's arguments, a stack frame's address, a
@@ -36,20 +37,27 @@ const sdk = vi.hoisted(() => ({
 const orders = vi.hoisted(() => ({
   readOrder: vi.fn<(token: unknown) => Promise<unknown>>(),
   orderStatusAction: vi.fn(),
+  receiptDocumentAction: vi.fn(),
+  readOrderReceipt: vi.fn<(token: unknown) => Promise<unknown>>(),
 }));
 vi.mock("@sentry/nextjs", () => sdk);
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/server/order-confirmation", () => ({
   readOrder: orders.readOrder,
 }));
+vi.mock("@/lib/server/receipts/read", () => ({
+  readOrderReceipt: orders.readOrderReceipt,
+}));
 vi.mock("@/app/(public)/order/[token]/actions", () => ({
   orderStatusAction: orders.orderStatusAction,
+  receiptDocumentAction: orders.receiptDocumentAction,
 }));
 
 import * as orderPage from "@/app/(public)/order/[token]/page";
 import { ORDER_HEAD } from "@/content/public/order";
 import type { OrderConfirmationRow } from "@/lib/schemas/order-confirmation";
 import { CONFIRMATION_TOKEN_PATTERN } from "@/lib/schemas/payments";
+import { receiptOf, type ReceiptFacts } from "@/lib/schemas/receipts";
 import {
   PRIVATE_ORDER_HEADERS,
   PRIVATE_ORDER_PATHS,
@@ -658,13 +666,65 @@ describe("4. the order route's own protections", () => {
     expect(orders.readOrder).toHaveBeenCalledTimes(1);
     expect(orders.readOrder).toHaveBeenCalledWith(TOKEN);
     const { children, ...shell } = page.props;
-    const { token, ask, view, ...rest } = children.props;
+    const { token, ask, askDocument, view, ...rest } = children.props;
     expect(token).toBe(TOKEN);
     expect(ask).toBe(orders.orderStatusAction);
-    expect(rest).toEqual({});
+    expect(askDocument).toBe(orders.receiptDocumentAction);
+    expect(rest).toEqual({ receipt: null });
+    // An order that is not confirmed has no receipt, and none is asked for.
+    expect(orders.readOrderReceipt).not.toHaveBeenCalled();
     // Neither the shell nor what the page shows of the order carries the token or its stored hash.
     expect(JSON.stringify([shell, view])).not.toContain(TOKEN);
     expect(JSON.stringify(view)).not.toContain(ROW.confirmation_token_hash);
+  });
+
+  it("S1.8 — a confirmed order's receipt is read with the same token; its PDF's place never reaches the page, and one that cannot be read leaves the page as it was", async () => {
+    const confirmed_at = new Date("2026-11-11T10:05:00.000Z");
+    orders.readOrder.mockResolvedValue({
+      status: "ok",
+      row: {
+        ...ROW,
+        confirmed_at,
+        payment_status: "captured",
+        fulfilment_status: "confirmed",
+        payments: { reported: 1, authorized: 0, captured: 1, failed: 0 },
+      },
+    });
+    const receiptShown = async () => {
+      const page = (await renderOrderPage()) as {
+        props: { children: { props: Record<string, unknown> } };
+      };
+      expect(orders.readOrderReceipt).toHaveBeenLastCalledWith(TOKEN);
+      return page.props.children.props.receipt;
+    };
+    const receipt: ReceiptFacts = {
+      ...ROW,
+      confirmed_at,
+      pincode: "400001",
+      payment_method: "upi",
+    };
+    orders.readOrderReceipt.mockResolvedValue({
+      status: "ok",
+      row: {
+        receipt,
+        document: {
+          state: "stored",
+          object_path: "orders/internal/receipt-v1.pdf",
+          sha256: "a".repeat(64),
+          byte_size: 1,
+        },
+      },
+    });
+    const shown = await receiptShown();
+    expect(shown).toEqual({ receipt: receiptOf(receipt), document: "stored" });
+    expect(JSON.stringify(shown)).not.toMatch(/orders\/|a{64}/);
+    for (const read of [
+      { status: "unavailable" },
+      { status: "ok", row: { receipt: null, document: { state: "missing" } } },
+    ]) {
+      orders.readOrderReceipt.mockResolvedValue(read);
+      expect(await receiptShown()).toBeNull();
+    }
   });
 
   it("denied: an order that cannot be read throws an error that names no token, and nothing is rendered", async () => {
@@ -752,12 +812,17 @@ describe("6. the order page keeps nothing in the browser", () => {
   const TOKEN_USES: readonly (readonly [use: string, form: RegExp])[] = [
     [
       "declared",
-      /^(?:token,|token: string;|const \{ token \} = await params;|params: Promise<\{ token: string \}>;|ask: \(token: string, askProvider: boolean\) => Promise<OrderStatusAnswer>;)$/,
+      /^(?:token,|token: string;|const \{ token \} = await params;|params: Promise<\{ token: string \}>;|\{ params \}: \{ params: Promise<\{ token: string \}> \},|ask: \(token: string, askProvider: boolean\) => Promise<OrderStatusAnswer>;|askDocument: \(token: string\) => Promise<ReceiptDocumentState \| null>;)$/,
     ],
     ["effect dependency", /^\}, \[[\w, ]+\]\);$/],
-    ["handed to the watcher", /\btoken=\{token\}/],
+    ["handed down", /\btoken=\{token\}/],
     ["status question", /\bask\(token, askProvider\)/],
     ["order read", /\breadOrder\(token\)/],
+    // S1.8: the receipt behind the same link, its download's address, and whether its PDF is there yet.
+    ["receipt read", /\breadOrderReceipt\(token\)/],
+    ["receipt link", /^href=\{`\/order\/\$\{token\}\/receipt`\}$/],
+    ["receipt answer", /^return downloadReceipt\(token\);$/],
+    ["document question", /\baskDocument\(token\)/],
   ];
   /** What a module does with the token beyond declaring it, line by line. */
   const tokenUsesOf = (relative: string): string[] =>
@@ -783,10 +848,24 @@ describe("6. the order page keeps nothing in the browser", () => {
     },
   );
 
-  // The page reads the order and hands the token down; the watcher asks the status question with it; nothing else.
+  // The page reads the order and hands the token down; the watcher and the receipt each ask their one question with it;
+  // nothing else.
   const USES: [module: string, uses: string[]][] = [
-    [`${ROUTE}/[token]/page.tsx`, ["handed to the watcher", "order read"]],
-    [`${COMPONENTS}/order-confirmation.tsx`, ["handed to the watcher"]],
+    [
+      `${ROUTE}/[token]/page.tsx`,
+      ["handed down", "order read", "receipt read"],
+    ],
+    [`${ROUTE}/[token]/receipt/route.ts`, ["receipt answer"]],
+    [
+      `${COMPONENTS}/order-confirmation.tsx`,
+      ["handed down", "handed down", "receipt link"],
+    ],
+    [`${COMPONENTS}/receipt.tsx`, []],
+    [
+      `${COMPONENTS}/receipt-machine.tsx`,
+      ["document question", "effect dependency"],
+    ],
+    [`${COMPONENTS}/document-poll.ts`, []],
     [
       `${COMPONENTS}/order-status-watcher.tsx`,
       ["effect dependency", "status question"],
@@ -799,7 +878,7 @@ describe("6. the order page keeps nothing in the browser", () => {
     expect(tokenUsesOf(relative)).toEqual(uses);
   });
 
-  it("the sweep also covers the status question's server action", () => {
+  it("the sweep also covers the two questions' server actions", () => {
     expect(SOURCES).toContain(`${ROUTE}/[token]/actions.ts`);
   });
 });
